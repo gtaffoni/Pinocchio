@@ -163,6 +163,42 @@ int initialize_fft(void)
     dprintf(VMSG, 0, "Using %d threads for FFTs\n", internal.nthreads_fft );
 #endif
   
+#ifdef USE_HEFFTE
+  /* HeFFTe: no pfft_init needed, FFTW init for allocation functions */
+#ifdef USE_FFT_THREADS
+  fftw_init_threads();
+#endif
+  fftw_mpi_init();
+
+  if(set_fft_decomposition())
+    return 1;
+
+  if (!ThisTask)
+    dprintf(VMSG, ThisTask, "cube subdivision [%d dim]: %d x %d x %d = %d processes\n",
+	    internal.tasks_subdivision_dim,
+	    internal.tasks_subdivision_3D[0],
+	    internal.tasks_subdivision_3D[1],
+	    internal.tasks_subdivision_3D[2],
+	    internal.tasks_subdivision_3D[0] *
+	    internal.tasks_subdivision_3D[1] *
+	    internal.tasks_subdivision_3D[2]);
+
+  /* Create a Cartesian communicator matching PFFT's process mesh */
+  {
+    int dims[3] = {0, 0, 0};
+    int periods[3] = {1, 1, 1};
+    for (int iii = 0; iii < internal.tasks_subdivision_dim; iii++)
+      dims[iii] = internal.tasks_subdivision_3D[iii];
+    for (int iii = internal.tasks_subdivision_dim; iii < 3; iii++)
+      dims[iii] = 1;
+    if (MPI_Cart_create(MPI_COMM_WORLD, internal.tasks_subdivision_dim, dims, periods, 0, &FFT_Comm) != MPI_SUCCESS)
+      {
+	if (!ThisTask)
+	  fprintf(stderr, "Error while creating MPI Cartesian communicator for HeFFTe\n");
+	return 1;
+      }
+  }
+#else
   /* Initialize pfft */
   pfft_init();
 
@@ -184,16 +220,17 @@ int initialize_fft(void)
 	    internal.tasks_subdivision_3D[0] *
 	    internal.tasks_subdivision_3D[1] *
 	    internal.tasks_subdivision_3D[2]);
-  
+
   if ( pfft_create_procmesh(internal.tasks_subdivision_dim, MPI_COMM_WORLD, internal.tasks_subdivision_3D, &FFT_Comm) )
     {
       int all = 1;
       for(int iii = 0; iii < internal.tasks_subdivision_dim; iii++)
   	all *= internal.tasks_subdivision_3D[iii];
-      
+
       pfft_fprintf(MPI_COMM_WORLD, stderr, "Error while creating communicator and mesh with %d processes\n", all);
       return 1;
     }
+#endif
 
   return 0;
 }

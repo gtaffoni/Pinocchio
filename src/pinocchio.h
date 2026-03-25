@@ -42,7 +42,18 @@
 #include <gsl/gsl_odeiv2.h>
 #include <gsl/gsl_spline.h>
 #include <fftw3-mpi.h>
-#include <pfft.h>
+#ifdef USE_HEFFTE
+  /* HeFFTe: plans are stored as static C++ objects in fmax-heffte.cpp */
+  typedef void* fft_plan_handle;
+  /* In C++ mode, restrict is not standard; silence compiler */
+  #ifdef __cplusplus
+    #ifndef restrict
+      #define restrict __restrict__
+    #endif
+  #endif
+#else
+  #include <pfft.h>
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -255,12 +266,20 @@ typedef struct
   ptrdiff_t          GSlocal_k[3];
   ptrdiff_t          GSstart_k[3];
   double             lower_k_cutoff, upper_k_cutoff, norm, BoxSize, CellSize;
+#ifdef USE_HEFFTE
+  fft_plan_handle    forward_plan, reverse_plan;  /* unused, plans are static in fmax-heffte.cpp */
+#else
   pfft_plan          forward_plan, reverse_plan;
+#endif
   unsigned long long Ntotal;
 } grid_data;
 extern grid_data *MyGrids;
 
+#ifdef USE_HEFFTE
+extern fftw_complex **cvector_fft;
+#else
 extern pfft_complex **cvector_fft;
+#endif
 extern double **rvector_fft;
 
 #ifdef READ_PK_TABLE

@@ -58,7 +58,11 @@ smoothing_data Smoothing;
 grid_data *MyGrids;
 int Ngrids;
 
+#ifdef USE_HEFFTE
+fftw_complex **cvector_fft;
+#else
 pfft_complex **cvector_fft;
+#endif
 double **rvector_fft;
 
 param_data params={0};

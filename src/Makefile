@@ -106,12 +106,15 @@ SYSTYPE ?= "base"
 
 ifeq ($(SYSTYPE),"base")
 CC          =  mpicc
+CXX         =  mpicxx
 CDEBUG      = -ggdb3 -Wall $(OMP_FLAG)
 COPTIMIZED  = -O3 -Wno-unused-result $(OMP_FLAG)
 FFTW_LIBR   = -L$(FFTW_LIB) -lfftw3_mpi -lfftw3 $(OMP_FFTW)
 FFTW_INCL   = -I$(HOME)/include
 PFFT_LIBR   = -L$(HOME)/lib -lpfft
 PFFT_INCL   = -I$(HOME)/include
+HEFFTE_LIBR = -L$(HOME)/lib -lheffte
+HEFFTE_INCL = -I$(HOME)/include
 
 MPI_LIBR    =
 MPI_INCL    =
@@ -139,12 +142,15 @@ endif
 
 ifeq ($(SYSTYPE),"pleiadi")
 CC          =  mpicc
+CXX         =  mpicxx
 CDEBUG      = -g -Wall $(OMP_FLAG)
 COPTIMIZED  = -O3 -Wno-unused-result $(OMP_FLAG)
 FFTW_LIBR   = -L/opt/cluster/spack/opt/spack/linux-centos7-broadwell/gcc-11.2.0/fftw-3.3.10-bap3ootbcmiypnmo7rouk57jbdhfjuty/lib -lfftw3_mpi -lfftw3 $(OMP_FFTW)
 FFTW_INCL   = -I/opt/cluster/spack/opt/spack/linux-centos7-broadwell/gcc-11.2.0/fftw-3.3.10-bap3ootbcmiypnmo7rouk57jbdhfjuty/include
 PFFT_LIBR   = -L/opt/cluster/spack/opt/spack/linux-centos7-broadwell/gcc-11.2.0/pfft-1.0.8-alpha-qy6lqerctfrhjzaoamzjhbpga2ofejqf/lib -lpfft
 PFFT_INCL   = -I/opt/cluster/spack/opt/spack/linux-centos7-broadwell/gcc-11.2.0/pfft-1.0.8-alpha-qy6lqerctfrhjzaoamzjhbpga2ofejqf/include
+HEFFTE_LIBR = -L$(HOME)/lib -lheffte
+HEFFTE_INCL = -I$(HOME)/include
 MPI_LIBR    =
 MPI_INCL    =
 GSL_LIBR    = -L/opt/cluster/spack/opt/spack/linux-centos7-broadwell/gcc-11.2.0/gsl-2.7.1-uehbowahpvubxundtx3cz4a4a5sdwzun/lib -lgsl -lgslcblas -lm
@@ -176,6 +182,8 @@ PFFT        = $(LIBDIR)/pfft/pfft
 PFFT_LIBR   = -L$(PFFT)/lib -lpfft
 PFFT_INCL   = -I$(PFFT)/include
 
+HEFFTE_LIBR = -L$(HOME)/lib -lheffte
+HEFFTE_INCL = -I$(HOME)/include
 
 PMT         = /leonardo_scratch/fast/CNHPC_1498509/lib/pmt/local
 PMT_LIBR    = -L$(PMT)/lib64 -lpmt
@@ -184,15 +192,35 @@ PMT_INCL    = -I$(PMT)/include
 endif
 
 
-########## System-specific Configuration end ########## 
+########## System-specific Configuration end ##########
+
+########## FFT Backend Selection ##########
+# Set FFT_BACKEND to HEFFTE to use HeFFTe instead of PFFT
+# Usage: make FFT_BACKEND=HEFFTE
+
+FFT_BACKEND ?= PFFT
+
+ifeq ($(FFT_BACKEND), HEFFTE)
+  CXX         ?= mpicxx
+  FFT_OBJ      = fmax-heffte.o
+  OPTIONS     += -DUSE_HEFFTE
+  FFT_EXT_LIBR = $(HEFFTE_LIBR)
+  FFT_EXT_INCL = $(HEFFTE_INCL)
+  LINKER       = $(CXX)
+else
+  FFT_OBJ      = fmax-pfft.o
+  FFT_EXT_LIBR = $(PFFT_LIBR)
+  FFT_EXT_INCL = $(PFFT_INCL)
+  LINKER       = $(CC)
+endif
 
 # Include paths for libraries #
 
-INC =  $(PFFT_INCL) $(FFTW_INCL) $(MPI_INCL) $(GSL_INCL)
+INC =  $(FFT_EXT_INCL) $(FFTW_INCL) $(MPI_INCL) $(GSL_INCL)
 
 # Library flags #
 
-LIB =  -lm $(PFFT_LIBR) $(FFTW_LIBR) $(MPI_LIBR) $(GSL_LIBR)
+LIB =  -lm $(FFT_EXT_LIBR) $(FFTW_LIBR) $(MPI_LIBR) $(GSL_LIBR)
 
 # Compiler options : choose from CDEBUG or COPTIMIZED #
 
@@ -203,22 +231,25 @@ COPTS = $(COPTIMIZED)
 endif
 # Source files #
 
-OBJECTS = fmax.o variables.o initialization.o collapse_times.o fmax-pfft.o GenIC.o \
+OBJECTS = fmax.o variables.o initialization.o collapse_times.o $(FFT_OBJ) GenIC.o \
 	ReadParamfile.o allocations.o LPT.o distribute.o \
 	fragment.o build_groups.o write_halos.o write_snapshot.o cosmo.o
 
 # Main targets and rules
 
 pinocchio: $(OBJECTS) pinocchio.o Makefile
-	$(CC) $(INC) $(COPTS) -o $(RUNDIR)$(EXEC) pinocchio.o $(OBJECTS) $(LIB)
+	$(LINKER) $(INC) $(COPTS) -o $(RUNDIR)$(EXEC) pinocchio.o $(OBJECTS) $(LIB)
 
 run_planner: $(OBJECTS) run_planner.o Makefile
-	$(CC) $(INC) $(COPTS) -o run_planner run_planner.o $(OBJECTS) $(LIB)	
+	$(LINKER) $(INC) $(COPTS) -o run_planner run_planner.o $(OBJECTS) $(LIB)
 
 # Generic rule for compiling source files #
 
 %.o: %.c Makefile pinocchio.h def_splines.h
 	$(CC) $(INC) $(COPTS) $(OPTIONS) -c $<
+
+%.o: %.cpp Makefile pinocchio.h def_splines.h
+	$(CXX) $(INC) $(COPTS) $(OPTIONS) -std=c++14 -c $<
 
 # Clean target #
 
