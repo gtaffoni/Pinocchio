@@ -443,7 +443,21 @@ int GenIC_large(int ThisGrid)
     }
   for( ; i < VectorLength; i++)
     kdensity[ThisGrid][i] *= fac;
-  
+
+  /* dump kdensity addr and values for debugging FFT symmetries */
+  {
+    char dump_fname[256];
+    sprintf(dump_fname, "kdensity_debug.task%04d.dat", ThisTask);
+    FILE *dump_fp = fopen(dump_fname, "w");
+    if (dump_fp != NULL)
+      {
+	fprintf(dump_fp, "# addr  Re(kdensity)  Im(kdensity)\n");
+	for (i = 0; i < VectorLength; i += 2)
+	  fprintf(dump_fp, "%d  %.15e  %.15e\n", i, kdensity[ThisGrid][i], kdensity[ThisGrid][i+1]);
+	fclose(dump_fp);
+      }
+  }
+
   // dump the kdensity cube on a ascii file
   // this part shall be removed in production,
   //   or made optional
