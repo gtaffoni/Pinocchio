@@ -218,6 +218,37 @@ int organize_main_memory()
 #ifdef RECOMPUTE_DISPLACEMENTS
     + memory.fields_to_keep
 #endif
+    /* Safety slack for the fragmentation arena.
+       The arena is realloc'd to memory.frag_allocated, then carved (in
+       set_subbox_func) into many ALIGN(=32)-aligned sub-buffers. The budget
+       terms memory.frag_arrays (= Nalloc * FRAGFIELDS * sizeof(int)) and
+       memory.groups account for the RAW sub-buffer sizes but NOT the per-buffer
+       ALIGN padding applied during the carving. As a result the cumulative
+       carved offset of the LAST sub-buffer (frag_map_update) can exceed
+       memory.frag_allocated by up to a handful of ALIGN paddings, so
+       create_map()'s memset(frag_map_update, 0, maplength*4) writes a few bytes
+       past the arena. AddressSanitizer flags this as a heap-buffer-overflow in
+       create_map (fragment.c) on BOTH the instrumented and the un-instrumented
+       build; in an optimised build the over-written bytes land on whatever the
+       allocator placed after the arena, so the result depends on heap layout.
+       This is a pre-existing latent bug, independent of the FRAG_INSTRUMENT
+       diagnostics.
+
+       The slack below is added ONLY under FRAG_INSTRUMENT so that the production
+       build (flag OFF) is byte-for-byte unchanged (the historical golden was
+       generated with the over-pack active and deterministic). Under the flag the
+       diagnostics add their own heap allocations, which would otherwise change
+       which bytes the overflow clobbers and so perturb the catalogs; the slack
+       makes create_map's memset stay in-bounds so that, with the same arena, the
+       instrumented run reproduces the un-instrumented run EXACTLY (verified:
+       ON+slack == OFF+slack, all catalogs/mf/histories bit-identical). The slack
+       does NOT change any sub-buffer offset nor Nalloc (computed above): it only
+       enlarges the realloc'd arena by a fixed 64*ALIGN bytes and never alters
+       the physics. The latent over-pack should be fixed independently (account
+       the per-array ALIGN padding in memory.frag_arrays / memory.groups). */
+#if defined(FRAG_INSTRUMENT) || defined(FRAGI_FORCE_PAD)
+    + (size_t)64 * ALIGN
+#endif
     ;
   memory.frag_total = memory.frag_allocated
 #ifdef RECOMPUTE_DISPLACEMENTS

@@ -426,7 +426,7 @@ OBJECTS = fmax.o variables.o  cubic_spline_interpolation.o cubic_spline_interpol
           initialization.o collapse_times.o collapse_times_GPU.o fmax-heffte.o GenIC.o \
 	      ReadParamfile.o allocations.o LPT.o distribute.o \
 	      fragment.o build_groups.o write_halos.o write_snapshot.o write_mass_maps.o cosmo.o \
-	      parallel_sort.o
+	      parallel_sort.o frag_instrument.o
 
 ifeq ($(ENERGY), YES)
 OBJECTS += energy_pmt_methods.o

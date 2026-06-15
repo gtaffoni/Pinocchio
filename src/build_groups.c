@@ -33,6 +33,10 @@
 #include "pinocchio.h"
 #include <gsl/gsl_sf.h>
 
+#ifdef FRAG_INSTRUMENT
+#include "frag_instrument.h"
+#endif
+
 #define NCOUNTERS 15
 
 unsigned long long int particle_name;
@@ -163,12 +167,26 @@ int build_groups(int Npeaks, double zstop, int first_call)
 #endif
 
     first_call = 0;
+
+#ifdef FRAG_INSTRUMENT
+    /* allocate footprint buffer for at most all stored particles of this task;
+       counters reset to zero */
+    fragi_init(subbox.Nstored);
+    if (!ThisTask)
+      printf("[%s] [FRAG_INSTRUMENT] instrumentation ON, capacity=%d records\n",
+             fdate(), subbox.Nstored);
+#endif
   }
   else
   {
     if (!ThisTask)
       printf("[%s] Restarting the fragmentation process to redshift %7.4f\n", fdate(), zstop);
   }
+
+#ifdef FRAG_INSTRUMENT
+  /* total loop wall time accumulates across all (paused) entries */
+  uint64_t fragi_t_loop_start = fragi_now_ns();
+#endif
 
   /************************************************************************
                     START OF THE CYCLE ON COLLAPSED PARTICLES
@@ -228,6 +246,13 @@ int build_groups(int Npeaks, double zstop, int first_call)
     for (i1 = 0; i1 < NV; i1++)
       neigh[i1] = 0; /* number of neighbours */
 
+#ifdef FRAG_INSTRUMENT
+    /* per-iteration instrumentation state */
+    int fragi_outcome = FRAGI_SKIP; /* default; refined in the branch below */
+    uint64_t fragi_t0;              /* scratch for read-only/mutant timing  */
+    fragi_ctr.n_particles++;
+#endif
+
     /*******************************************/
     /* PARTICLE COORDINATES AND PEAK CONDITION */
     /*******************************************/
@@ -261,8 +286,14 @@ int build_groups(int Npeaks, double zstop, int first_call)
       peak_cond = 1;
       /* checks whether the neighbouring particles collapse later */
 
+#ifdef FRAG_INSTRUMENT
+      fragi_t0 = fragi_now_ns();
+#endif
       for (nn = 0; nn < NV; nn++)
       {
+#ifdef FRAG_INSTRUMENT
+        fragi_ctr.n_neigh_lookup++;
+#endif
         /* coordinates of the neighbouring particle */
         switch (nn)
         {
@@ -341,6 +372,11 @@ int build_groups(int Npeaks, double zstop, int first_call)
       for (nn = neigrp = 0; nn < NV; nn++)
         if (neigh[nn] > FILAMENT)
           neigrp++;
+
+#ifdef FRAG_INSTRUMENT
+      /* neighbour gather + peak test is the read-only "scan" phase */
+      fragi_ctr.t_readonly_ns += fragi_now_ns() - fragi_t0;
+#endif
 
       if (neigrp > 0 && good_particle)
         counters[neigrp]++;
@@ -455,6 +491,10 @@ int build_groups(int Npeaks, double zstop, int first_call)
                                  FIRST CASE: PEAK
       **********************************************************************/
 
+#ifdef FRAG_INSTRUMENT
+      fragi_outcome = FRAGI_PEAK;
+#endif
+
       /* New group */
       if (good_particle)
         counters[0]++;
@@ -556,6 +596,9 @@ int build_groups(int Npeaks, double zstop, int first_call)
         accrflag = 1;
         to_group = neigh[0];
         accretion(to_group, ibox, jbox, kbox, iz, frag[iz].Fmax);
+#ifdef FRAG_INSTRUMENT
+        fragi_outcome = FRAGI_ACCRETE;
+#endif
       }
       else
       {
@@ -568,6 +611,10 @@ int build_groups(int Npeaks, double zstop, int first_call)
         groups[FILAMENT].Mass++;
         group_ID[iz] = FILAMENT;
         linking_list[iz] = iz;
+#ifdef FRAG_INSTRUMENT
+        fragi_outcome = FRAGI_FILAMENT;
+        fragi_ctr.n_linking_ops++;
+#endif
       }
     }
     else if (neigrp > 1)
@@ -605,6 +652,9 @@ int build_groups(int Npeaks, double zstop, int first_call)
         accrflag = 1;
         to_group = neigh[accgrp];
         accretion(neigh[accgrp], ibox, jbox, kbox, iz, frag[iz].Fmax);
+#ifdef FRAG_INSTRUMENT
+        fragi_outcome = FRAGI_ACCRETE;
+#endif
       }
 
       /* Then checks by pairs whether the groups must be merged together */
@@ -630,6 +680,9 @@ int build_groups(int Npeaks, double zstop, int first_call)
 
       if (nmerge > 0)
       {
+#ifdef FRAG_INSTRUMENT
+        fragi_outcome = FRAGI_MERGE;
+#endif
         for (ig1 = 0; ig1 < neigrp; ig1++)
           for (ig2 = 0; ig2 < ig1; ig2++)
             if (merge[ig1][ig2] == 1 && neigh[ig1] != neigh[ig2])
@@ -693,6 +746,10 @@ int build_groups(int Npeaks, double zstop, int first_call)
           accrflag = 1;
           to_group = neigh[accgrp];
           accretion(neigh[accgrp], ibox, jbox, kbox, iz, frag[iz].Fmax);
+#ifdef FRAG_INSTRUMENT
+          if (fragi_outcome != FRAGI_MERGE)
+            fragi_outcome = FRAGI_ACCRETE;
+#endif
         }
         else
         {
@@ -707,6 +764,11 @@ int build_groups(int Npeaks, double zstop, int first_call)
           groups[FILAMENT].Mass++;
           group_ID[iz] = FILAMENT;
           linking_list[iz] = iz;
+#ifdef FRAG_INSTRUMENT
+          fragi_ctr.n_linking_ops++;
+          if (fragi_outcome != FRAGI_MERGE)
+            fragi_outcome = FRAGI_FILAMENT;
+#endif
         }
       }
     }
@@ -720,6 +782,10 @@ int build_groups(int Npeaks, double zstop, int first_call)
       groups[FILAMENT].Mass++;
       group_ID[iz] = FILAMENT;
       linking_list[iz] = iz;
+#ifdef FRAG_INSTRUMENT
+      fragi_outcome = FRAGI_FILAMENT;
+      fragi_ctr.n_linking_ops++;
+#endif
 
       /****************/
       /* end of cases */
@@ -766,6 +832,15 @@ int build_groups(int Npeaks, double zstop, int first_call)
           }
         }
     }
+
+#ifdef FRAG_INSTRUMENT
+    /* Record the footprint of this particle (Metric A & B). neigh[] holds the
+       final neighbour-group ids (post-merge remap); group_ID[iz] is the group
+       the particle ended up in (new peak / accretion target / FILAMENT). */
+    fragi_record_particle((float)frag[iz].Fmax, (int)iz, ibox, jbox, kbox,
+                          fragi_outcome, good_particle,
+                          neigh, neigrp, group_ID[iz]);
+#endif
 
 #ifdef PLC
     /* if this is the end of the cycle for PLC, perform a last check
@@ -981,6 +1056,10 @@ through the PLC since last time */
       if (!ThisTask)
         printf("[%s] Pausing fragmentation process\n", fdate());
       last_z = this_z + 1;
+#ifdef FRAG_INSTRUMENT
+      /* accumulate the wall time spent in this (paused) loop entry */
+      fragi_ctr.t_total_ns += fragi_now_ns() - fragi_t_loop_start;
+#endif
       return 0;
     }
 
@@ -1097,6 +1176,14 @@ through the PLC since last time */
 
 #endif
 
+#ifdef FRAG_INSTRUMENT
+  /* final loop entry completed: accumulate its time, write the report and
+     release the footprint buffer */
+  fragi_ctr.t_total_ns += fragi_now_ns() - fragi_t_loop_start;
+  fragi_report();
+  fragi_free();
+#endif
+
   /* Bye! */
 
   return 0;
@@ -1146,6 +1233,10 @@ PRODFLOAT virial(int mass, PRODFLOAT F, int flag)
   */
 
   PRODFLOAT r2, rlag, sigmaD;
+
+#ifdef FRAG_INSTRUMENT
+  fragi_ctr.n_virial++;
+#endif
 
   /* the Lagrangian radius in grid units is just the cubic root of the
   halo mass */
@@ -1230,6 +1321,12 @@ void merge_groups(int grp1, int grp2, PRODFLOAT time)
 
   int i1;
 
+#ifdef FRAG_INSTRUMENT
+  fragi_ctr.n_merge++;
+  fragi_ctr.n_linking_ops++; /* a merge splices two linking lists */
+  uint64_t fragi_mt0 = fragi_now_ns();
+#endif
+
 #ifdef SNAPSHOT
   /* updates zacc of particles in case one of the halos (or both)
      was below the MinHaloMass threshold but the merged halo is above
@@ -1307,6 +1404,10 @@ void merge_groups(int grp1, int grp2, PRODFLOAT time)
   if (groups[grp1].Mass >= params.MinHaloMass && groups[grp1].t_appear == -1)
     groups[grp1].t_appear = time;
 
+#ifdef FRAG_INSTRUMENT
+  fragi_ctr.t_mutant_ns += fragi_now_ns() - fragi_mt0;
+#endif
+
   /* Bye! */
 }
 
@@ -1315,6 +1416,10 @@ void update_history(int g1, int g2, PRODFLOAT time)
   /* Upgrade the history of a group: g1 flows into g2 */
 
   int old_i;
+
+#ifdef FRAG_INSTRUMENT
+  fragi_ctr.n_update_history++;
+#endif
 
   /* if groups have no branches */
   if (groups[g1].ll == g1 && groups[g2].ll == g2)
@@ -1370,6 +1475,12 @@ void accretion(int group, int i, int j, int k, int indx, PRODFLOAT F)
 {
   /* Accretes the point (i,j,k) on the group */
 
+#ifdef FRAG_INSTRUMENT
+  fragi_ctr.n_accretion++;
+  fragi_ctr.n_linking_ops++; /* this accretion appends to the linking list */
+  uint64_t fragi_at0 = fragi_now_ns();
+#endif
+
   set_obj(group, F, &obj1);
   set_point(i, j, k, indx, F, &obj2);
   update(&obj1, &obj2);
@@ -1405,6 +1516,10 @@ void accretion(int group, int i, int j, int k, int indx, PRODFLOAT F)
   if (groups[group].Mass >= params.MinHaloMass)
     frag[indx].zacc = F - 1.0;
 #endif
+
+#ifdef FRAG_INSTRUMENT
+  fragi_ctr.t_mutant_ns += fragi_now_ns() - fragi_at0;
+#endif
 }
 
 /* CONDITIONS */
@@ -1414,6 +1529,10 @@ void condition_for_accretion(int call, int i, int j, int k, int ind, PRODFLOAT F
   /* Checks whether a particle should be accreted on a group */
 
   double dx = 0, dy = 0, dz = 0, d2;
+
+#ifdef FRAG_INSTRUMENT
+  uint64_t fragi_ct0 = fragi_now_ns();
+#endif
 
   /* compute the capture radius of the group */
   *rr = virial(groups[grp].Mass, Fmax, 1);
@@ -1439,6 +1558,9 @@ void condition_for_accretion(int call, int i, int j, int k, int ind, PRODFLOAT F
         *dd = d2;
     }
   }
+#ifdef FRAG_INSTRUMENT
+  fragi_ctr.t_readonly_ns += fragi_now_ns() - fragi_ct0;
+#endif
 }
 
 void condition_for_merging(PRODFLOAT Fmax, int grp1, int grp2, int *merge_flag)
@@ -1446,6 +1568,10 @@ void condition_for_merging(PRODFLOAT Fmax, int grp1, int grp2, int *merge_flag)
   /* Checks whether two groups must be merged */
 
   double rvir1, rvir2, dd, rr, dx, dy, dz;
+
+#ifdef FRAG_INSTRUMENT
+  uint64_t fragi_ct0 = fragi_now_ns();
+#endif
 
   *merge_flag = 0;
   rvir1 = virial(groups[grp1].Mass, Fmax, 0);
@@ -1469,6 +1595,9 @@ void condition_for_merging(PRODFLOAT Fmax, int grp1, int grp2, int *merge_flag)
         *merge_flag = 1;
     }
   }
+#ifdef FRAG_INSTRUMENT
+  fragi_ctr.t_readonly_ns += fragi_now_ns() - fragi_ct0;
+#endif
 }
 
 /* DISPLACEMENTS */
@@ -1670,6 +1799,10 @@ PRODFLOAT q2x(int i, pos_data *myobj, int pbc, double Box, int order)
 
   PRODFLOAT pos;
 
+#ifdef FRAG_INSTRUMENT
+  fragi_ctr.n_q2x++;
+#endif
+
   if (!ScaleDep.myseg)
   {
     /* if the redshift falls before the end of the first segment
@@ -1753,6 +1886,10 @@ PRODFLOAT distance(int i, pos_data *obj1, pos_data *obj2)
   /* return the 1D distance of two objects, respecting PBCs */
 
   PRODFLOAT d;
+
+#ifdef FRAG_INSTRUMENT
+  fragi_ctr.n_distance++;
+#endif
 
   /* here displacements are computed at the ORDER_FOR_GROUPS order */
   d = q2x(i, obj2, subbox.pbc[i], (double)subbox.Lgwbl[i], ORDER_FOR_GROUPS) - q2x(i, obj1, subbox.pbc[i], (double)subbox.Lgwbl[i], ORDER_FOR_GROUPS);
