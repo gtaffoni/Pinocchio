@@ -124,6 +124,20 @@ extern int            fragi_nrecs;  /* number actually filled             */
 extern int            fragi_cap;    /* allocated capacity                 */
 extern fragi_counters fragi_ctr;
 
+/* STEP 2 (read-only / mutant split) instrumentation.  Defined in
+   build_groups.c only when the precompute path is compiled in (i.e. the
+   scale-independent growth build).  When the precompute is not compiled,
+   these symbols are absent; the reporter guards their use with the same
+   FRAG_PRECOMPUTE_WEIGHTS macro. */
+#if !defined(SCALE_DEPENDENT)
+#define FRAG_PRECOMPUTE_WEIGHTS
+extern uint64_t fragi_t_precompute_ns;   /* OpenMP pure read-only batch time   */
+extern uint64_t fragi_t_peak_ro_ns;      /* serial pure peak-scan time         */
+extern uint64_t fragi_n_setpoint;        /* set_point calls served from cache  */
+extern uint64_t fragi_n_setpoint_inline; /* set_point calls fallen back inline */
+extern size_t   fragi_precompute_bytes;  /* weight-cache memory cost (bytes)   */
+#endif
+
 /* monotonic clock helper, returns nanoseconds */
 static inline uint64_t fragi_now_ns(void)
 {

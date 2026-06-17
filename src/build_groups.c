@@ -45,6 +45,259 @@ pos_data obj1, obj2;
 
 void set_weight(pos_data *);
 
+/* ====================================================================== *
+ *  STEP 2 of the GPU re-engineering: read-only / mutant split.
+ *
+ *  The serial group-building loop repeatedly builds the "particle side"
+ *  pos_data via set_point(i,j,k,ind,F,&obj) using F = frag[ind].Fmax (the
+ *  particle's OWN collapse time).  Everything set_point writes is a PURE
+ *  per-particle function of (Lagrangian cell, LPT displacement vectors,
+ *  Fmax) and of the current fragmentation segment ScaleDep.myseg; it does
+ *  NOT depend on the mutating group state.  The only EXPENSIVE part is the
+ *  interpolation weight set (w, w2, w31, w32) computed by set_weight()
+ *  through the growth-factor splines; the q[] and v*[] fields are trivial
+ *  loads.
+ *
+ *  We therefore precompute, once per segment, the four growth weights for
+ *  every stored particle at its own Fmax, in an order-independent OpenMP
+ *  batch, and let the serial apply read them back.  This is the offloadable
+ *  "read-only pure" kernel that STEP 3 will move to the GPU.
+ *
+ *  Bit-identical guarantees:
+ *   - The weights are a deterministic function of z = Fmax-1 only (in the
+ *     scale-independent build myk = params.k_for_GM is constant and the
+ *     growth interpolation ignores k), evaluated on the same read-only
+ *     SPLINE[] tables with the same my_spline_eval extrapolation rule, so
+ *     the precomputed value equals exactly what set_weight() would produce
+ *     inline.
+ *   - set_point() uses the cached weights ONLY when the requested F equals
+ *     frag[ind].Fmax exactly (the common case).  The filament-accretion
+ *     path (build_groups.c case 4) calls set_point on a NEIGHBOUR particle
+ *     ind with F = frag[iz].Fmax of a DIFFERENT particle; there F !=
+ *     frag[ind].Fmax in general, so set_point falls back to the inline
+ *     set_weight() and correctness is preserved.
+ *
+ *  This is enabled only for the scale-independent growth build.  Under
+ *  SCALE_DEPENDENT the per-object myk interpolation differs between the
+ *  particle side (set_point) and is not covered by this precompute, so the
+ *  code keeps the original inline path unchanged.
+ * ====================================================================== */
+#if !defined(SCALE_DEPENDENT)
+#define FRAG_PRECOMPUTE_WEIGHTS
+
+#include <gsl/gsl_spline.h>
+#include "def_splines.h" /* SP_GROW1/2/31/32 indices into SPLINE[] */
+
+/* cached per-particle growth weights, indexed by frag[] index (0..Nstored-1) */
+typedef struct
+{
+  PRODFLOAT w;
+#ifdef TWO_LPT
+  PRODFLOAT w2;
+#ifdef THREE_LPT
+  PRODFLOAT w31, w32;
+#endif
+#endif
+} frag_weight_t;
+
+static frag_weight_t *frag_weights = NULL; /* sized frag_weights_cap            */
+static int frag_weights_cap = 0;           /* allocated capacity                 */
+static int frag_weights_n = 0;             /* number of valid entries [0,n)      */
+static int frag_weights_valid = 0;         /* 1 if cache holds current segment   */
+static int frag_weights_seg = -1;          /* segment the cache was built for    */
+
+#ifdef FRAG_INSTRUMENT
+#include "frag_instrument.h"
+/* extra timers/quotas for the pure read-only batch (STEP 2) */
+uint64_t fragi_t_precompute_ns = 0;   /* wall time of the OpenMP batch          */
+uint64_t fragi_t_peak_ro_ns = 0;      /* serial peak-scan read-only time        */
+uint64_t fragi_n_setpoint = 0;        /* set_point calls served from cache      */
+uint64_t fragi_n_setpoint_inline = 0; /* set_point calls that fell back inline  */
+size_t   fragi_precompute_bytes = 0;  /* memory cost of the weight cache        */
+#endif
+
+/* Thread-safe evaluation of a single growth spline at redshift z, using a
+   caller-private GSL accelerator.  This replicates my_spline_eval() exactly
+   (same linear extrapolation beyond the table range, same gsl_spline_eval in
+   between).  SPLINE[] is read-only and shared; only the private accel is
+   mutated, and gsl_spline_eval returns a value independent of the accel
+   state, so the result is bit-identical to the global-accel evaluation while
+   being free of data races. */
+static inline double frag_spline_eval_ts(gsl_spline *spline, double x,
+                                         gsl_interp_accel *accel)
+{
+  if (x < spline->x[0])
+    return spline->y[0] + (x - spline->x[0]) *
+                              (spline->y[1] - spline->y[0]) /
+                              (spline->x[1] - spline->x[0]);
+  else if (x > spline->x[spline->size - 1])
+    return spline->y[spline->size - 1] +
+           (x - spline->x[spline->size - 1]) *
+               (spline->y[spline->size - 1] - spline->y[spline->size - 2]) /
+               (spline->x[spline->size - 1] - spline->x[spline->size - 2]);
+  else
+    return gsl_spline_eval(spline, x, accel);
+}
+
+/* Thread-safe replicas of GrowingMode* for the scale-independent build.
+   InterpolateGrowth() ignores k when !SCALE_DEPENDENT, so these depend on z
+   only and reproduce cosmo.c exactly. */
+static inline double frag_GrowingMode_ts(double z, gsl_interp_accel *a)
+{
+  return pow(10., frag_spline_eval_ts(SPLINE[SP_GROW1], -log10(1. + z), a));
+}
+#ifdef TWO_LPT
+static inline double frag_GrowingMode_2LPT_ts(double z, gsl_interp_accel *a)
+{
+  return pow(10., frag_spline_eval_ts(SPLINE[SP_GROW2], -log10(1. + z), a));
+}
+#ifdef THREE_LPT
+static inline double frag_GrowingMode_3LPT_1_ts(double z, gsl_interp_accel *a)
+{
+  return -pow(10., frag_spline_eval_ts(SPLINE[SP_GROW31], -log10(1. + z), a));
+}
+static inline double frag_GrowingMode_3LPT_2_ts(double z, gsl_interp_accel *a)
+{
+  return pow(10., frag_spline_eval_ts(SPLINE[SP_GROW32], -log10(1. + z), a));
+}
+#endif
+#endif
+
+/* Build the per-particle growth-weight cache for the CURRENT segment.
+   Order-independent: each particle's weights depend only on its own Fmax and
+   on the (segment-constant) denominators, so the loop parallelises trivially.
+
+   The segment-boundary growth values (the denominators / interpolation
+   anchors) are identical for every particle, so they are computed ONCE here
+   reusing the production GrowingMode* functions (serial, exact), and only the
+   per-particle numerator at z = Fmax-1 is evaluated inside the parallel loop
+   with thread-private accelerators. */
+static void frag_precompute_weights(int nstored)
+{
+  if (nstored <= 0)
+  {
+    frag_weights_n = 0;
+    frag_weights_valid = 1;
+    frag_weights_seg = ScaleDep.myseg;
+    return;
+  }
+
+  /* (re)allocate the cache if needed */
+  if (frag_weights_cap < nstored)
+  {
+    free(frag_weights);
+    frag_weights = (frag_weight_t *)malloc((size_t)nstored * sizeof(frag_weight_t));
+    if (frag_weights == NULL)
+    {
+      /* graceful fallback: disable the cache, the apply path computes inline */
+      frag_weights_cap = 0;
+      frag_weights_valid = 0;
+      if (!ThisTask)
+        printf("[%s] [STEP2] WARNING: could not allocate %zu bytes for weight "
+               "cache; using inline set_weight()\n",
+               fdate(), (size_t)nstored * sizeof(frag_weight_t));
+      return;
+    }
+    frag_weights_cap = nstored;
+  }
+#ifdef FRAG_INSTRUMENT
+  fragi_precompute_bytes = (size_t)frag_weights_cap * sizeof(frag_weight_t);
+  uint64_t t0 = fragi_now_ns();
+#endif
+
+  const int seg = ScaleDep.myseg;
+  const double k = params.k_for_GM; /* unused by the scale-independent splines */
+  (void)k;
+
+  /* segment-constant denominators / interpolation anchors (computed once,
+     serially, with the production functions -> exact) */
+  const double zseg = ScaleDep.z[seg];
+  const double D_seg = GrowingMode(zseg, k);
+  const double Dprev = (seg ? GrowingMode(ScaleDep.z[seg - 1], k) : 0.0);
+#ifdef TWO_LPT
+  const double D2_seg = GrowingMode_2LPT(zseg, k);
+  const double D2prev = (seg ? GrowingMode_2LPT(ScaleDep.z[seg - 1], k) : 0.0);
+#ifdef THREE_LPT
+  const double D31_seg = GrowingMode_3LPT_1(zseg, k);
+  const double D31prev = (seg ? GrowingMode_3LPT_1(ScaleDep.z[seg - 1], k) : 0.0);
+  const double D32_seg = GrowingMode_3LPT_2(zseg, k);
+  const double D32prev = (seg ? GrowingMode_3LPT_2(ScaleDep.z[seg - 1], k) : 0.0);
+#endif
+#endif
+
+#pragma omp parallel
+  {
+    /* thread-private GSL accelerators -> no race on the shared global ACCEL[] */
+    gsl_interp_accel *a1 = gsl_interp_accel_alloc();
+#ifdef TWO_LPT
+    gsl_interp_accel *a2 = gsl_interp_accel_alloc();
+#ifdef THREE_LPT
+    gsl_interp_accel *a31 = gsl_interp_accel_alloc();
+    gsl_interp_accel *a32 = gsl_interp_accel_alloc();
+#endif
+#endif
+
+#pragma omp for schedule(static)
+    for (int ind = 0; ind < nstored; ind++)
+    {
+      const double z = (double)frag[ind].Fmax - 1.0;
+
+      double Dz = frag_GrowingMode_ts(z, a1);
+      if (!seg)
+        frag_weights[ind].w = (PRODFLOAT)(Dz / D_seg);
+      else
+        frag_weights[ind].w = (PRODFLOAT)((Dz - Dprev) / (D_seg - Dprev));
+#ifdef TWO_LPT
+      double D2z = frag_GrowingMode_2LPT_ts(z, a2);
+      if (!seg)
+        frag_weights[ind].w2 = (PRODFLOAT)(D2z / D2_seg);
+      else
+        frag_weights[ind].w2 = (PRODFLOAT)((D2z - D2prev) / (D2_seg - D2prev));
+#ifdef THREE_LPT
+      double D31z = frag_GrowingMode_3LPT_1_ts(z, a31);
+      double D32z = frag_GrowingMode_3LPT_2_ts(z, a32);
+      if (!seg)
+      {
+        frag_weights[ind].w31 = (PRODFLOAT)(D31z / D31_seg);
+        frag_weights[ind].w32 = (PRODFLOAT)(D32z / D32_seg);
+      }
+      else
+      {
+        frag_weights[ind].w31 = (PRODFLOAT)((D31z - D31prev) / (D31_seg - D31prev));
+        frag_weights[ind].w32 = (PRODFLOAT)((D32z - D32prev) / (D32_seg - D32prev));
+      }
+#endif
+#endif
+    }
+
+    gsl_interp_accel_free(a1);
+#ifdef TWO_LPT
+    gsl_interp_accel_free(a2);
+#ifdef THREE_LPT
+    gsl_interp_accel_free(a31);
+    gsl_interp_accel_free(a32);
+#endif
+#endif
+  } /* omp parallel */
+
+  frag_weights_n = nstored;
+  frag_weights_valid = 1;
+  frag_weights_seg = seg;
+#ifdef FRAG_INSTRUMENT
+  fragi_t_precompute_ns += fragi_now_ns() - t0;
+#endif
+}
+
+void frag_precompute_weights_free(void)
+{
+  free(frag_weights);
+  frag_weights = NULL;
+  frag_weights_cap = 0;
+  frag_weights_valid = 0;
+  frag_weights_seg = -1;
+}
+#endif /* !SCALE_DEPENDENT */
+
 #ifdef PLC
 const gsl_root_fsolver_type *brent;
 gsl_root_fsolver *solver;
@@ -186,6 +439,17 @@ int build_groups(int Npeaks, double zstop, int first_call)
 #ifdef FRAG_INSTRUMENT
   /* total loop wall time accumulates across all (paused) entries */
   uint64_t fragi_t_loop_start = fragi_now_ns();
+#endif
+
+#ifdef FRAG_PRECOMPUTE_WEIGHTS
+  /* STEP 2 read-only batch: (re)build the per-particle growth-weight cache for
+     the current fragmentation segment.  Order-independent over all stored
+     particles; rebuilt only when the segment changes (a PLC pause/resume stays
+     in the same segment and reuses the cache).  Indexed by frag[] index, which
+     is what set_point() receives, so it works for both default and classic
+     fragmentation (where indices[] only reorders, not relabels, particles). */
+  if (!frag_weights_valid || frag_weights_seg != ScaleDep.myseg)
+    frag_precompute_weights((int)subbox.Nstored);
 #endif
 
   /************************************************************************
@@ -374,8 +638,17 @@ int build_groups(int Npeaks, double zstop, int first_call)
           neigrp++;
 
 #ifdef FRAG_INSTRUMENT
-      /* neighbour gather + peak test is the read-only "scan" phase */
-      fragi_ctr.t_readonly_ns += fragi_now_ns() - fragi_t0;
+      /* neighbour gather + peak test is the read-only "scan" phase.
+         It is also PURE (depends only on the static Fmax of the 6 Lagrangian
+         neighbours), so it is part of the bit-identically offloadable work;
+         track it in its own bucket in addition to the global read-only one. */
+      {
+        uint64_t dt = fragi_now_ns() - fragi_t0;
+        fragi_ctr.t_readonly_ns += dt;
+#ifdef FRAG_PRECOMPUTE_WEIGHTS
+        fragi_t_peak_ro_ns += dt;
+#endif
+      }
 #endif
 
       if (neigrp > 0 && good_particle)
@@ -1184,6 +1457,13 @@ through the PLC since last time */
   fragi_free();
 #endif
 
+#ifdef FRAG_PRECOMPUTE_WEIGHTS
+  /* This segment is fully processed (this point is NOT reached on a PLC
+     pause/resume, where we return earlier and keep the cache live); release
+     the weight cache.  The next segment rebuilds it. */
+  frag_precompute_weights_free();
+#endif
+
   /* Bye! */
 
   return 0;
@@ -1718,7 +1998,36 @@ void set_point(int i, int j, int k, int ind, PRODFLOAT F, pos_data *myobj)
   myobj->myk = params.k_for_GM;
 #endif
 
+#ifdef FRAG_PRECOMPUTE_WEIGHTS
+  /* STEP 2: consume the precomputed growth weights when this call uses the
+     particle's OWN collapse time (the common case).  The filament-accretion
+     path evaluates a neighbour particle at a different F (frag[iz].Fmax),
+     so there we fall back to the exact inline set_weight(). */
+  if (frag_weights_valid && ind >= 0 && ind < frag_weights_n &&
+      F == frag[ind].Fmax)
+  {
+    myobj->w = frag_weights[ind].w;
+#ifdef TWO_LPT
+    myobj->w2 = frag_weights[ind].w2;
+#ifdef THREE_LPT
+    myobj->w31 = frag_weights[ind].w31;
+    myobj->w32 = frag_weights[ind].w32;
+#endif
+#endif
+#ifdef FRAG_INSTRUMENT
+    fragi_n_setpoint++;
+#endif
+  }
+  else
+  {
+    set_weight(myobj);
+#ifdef FRAG_INSTRUMENT
+    fragi_n_setpoint_inline++;
+#endif
+  }
+#else
   set_weight(myobj);
+#endif
 
   myobj->M = 1;
   myobj->q[0] = i + SHIFT;

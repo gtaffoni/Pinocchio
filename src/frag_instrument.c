@@ -392,6 +392,48 @@ void fragi_report(void)
   else
     fprintf(fp, "C amdahl_ceiling_readonly_offload  inf\n");
 
+  /* ----------------------------------------------------------------------
+     METRIC D (STEP 2): pure read-only that is precomputed bit-identically
+     -------------------------------------------------------------------- */
+#ifdef FRAG_PRECOMPUTE_WEIGHTS
+  fprintf(fp, "#\n");
+  fprintf(fp, "########################################################\n");
+  fprintf(fp, "# METRIC D: STEP-2 read-only/mutant split\n");
+  fprintf(fp, "# The PURE read-only work that is precomputed bit-identically\n");
+  fprintf(fp, "#   is (a) the per-particle growth weights (particle-side\n");
+  fprintf(fp, "#   set_point, batched with OpenMP) plus (b) the 6-neighbour\n");
+  fprintf(fp, "#   peak scan. This is what STEP 3 can offload to the GPU.\n");
+  fprintf(fp, "#   It does NOT include the group-side set_obj()/virial(Mass),\n");
+  fprintf(fp, "#   which depend on the mutating group state.\n");
+  fprintf(fp, "########################################################\n");
+
+  double t_pre  = (double)fragi_t_precompute_ns * 1e-9; /* batch (already || ) */
+  double t_peak = (double)fragi_t_peak_ro_ns   * 1e-9;  /* serial peak scan    */
+  double t_pure = t_pre + t_peak;
+
+  unsigned long long n_cache  = (unsigned long long)fragi_n_setpoint;
+  unsigned long long n_inline = (unsigned long long)fragi_n_setpoint_inline;
+  unsigned long long n_sp_tot = n_cache + n_inline;
+
+  fprintf(fp, "D weight_cache_bytes        %zu\n", fragi_precompute_bytes);
+  fprintf(fp, "D set_point_from_cache      %llu\n", n_cache);
+  fprintf(fp, "D set_point_inline_fallback %llu\n", n_inline);
+  if (n_sp_tot > 0)
+    fprintf(fp, "D frac_set_point_cached     %.6f\n",
+            (double)n_cache / (double)n_sp_tot);
+
+  fprintf(fp, "D time_precompute_batch     %.6f\n", t_pre);
+  fprintf(fp, "D time_peak_scan_pure       %.6f\n", t_peak);
+  fprintf(fp, "D time_pure_readonly        %.6f\n", t_pure);
+  if (t_tot > 0.0)
+    fprintf(fp, "D frac_pure_of_total        %.6f\n", t_pure / t_tot);
+  if (t_ro > 0.0)
+    fprintf(fp, "D frac_pure_of_readonly     %.6f\n", t_pure / t_ro);
+  /* The batch alone (the GPU-offloadable kernel) vs the total loop. */
+  if (t_tot > 0.0)
+    fprintf(fp, "D frac_batch_of_total       %.6f\n", t_pre / t_tot);
+#endif
+
   fclose(fp);
 
   if (ThisTask == 0)
