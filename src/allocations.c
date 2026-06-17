@@ -228,6 +228,15 @@ int organize_main_memory()
       memory.frag_arrays += Nalloc * sizeof(int);
       ALIGN_MEMORY_BLOCK(memory.frag_arrays);
   }
+  /* (b') pos_index: dense inverse map of sorted_pos used by find_location().
+         It is indexed by grid position COORD_TO_INDEX in [0, subbox.Npart),
+         so it must be sized at the FULL subbox grid volume (subbox.Npart =
+         Lgwbl[x]*Lgwbl[y]*Lgwbl[z]), NOT at Nalloc.  It is carved (and
+         ALIGN-padded) right after sorted_pos, so its size+pad must be
+         budgeted here too, otherwise the trailing frag_map / frag_map_update
+         buffers spill past the arena (heap-buffer-overflow). */
+  memory.frag_arrays += (size_t)subbox.Npart * sizeof(int);
+  ALIGN_MEMORY_BLOCK(memory.frag_arrays);
   /* this is the memory occupied by fragmentation */
   memory.frag_allocated = memory.prods + memory.frag_prods + memory.groups + memory.frag_arrays
 #ifdef RECOMPUTE_DISPLACEMENTS
@@ -1030,6 +1039,13 @@ int reallocate_memory_for_fragmentation()
   ALIGN_MEMORY_BLOCK(count_memory);
   sorted_pos = (int *)(main_memory + count_memory);
   count_memory += subbox.Nalloc * sizeof(int);
+  ALIGN_MEMORY_BLOCK(count_memory);
+  /* Dense inverse map for find_location(): sized at the full subbox grid volume
+     (subbox.Npart), NOT at Nalloc, since it is indexed by grid position.
+     Budgeted in memory.frag_arrays above with matching ALIGN padding.
+     Filled (initialised to -1, then populated) in sort_and_organize(). */
+  pos_index = (int *)(main_memory + count_memory);
+  count_memory += (size_t)subbox.Npart * sizeof(int);
   ALIGN_MEMORY_BLOCK(count_memory);
   frag_map = (unsigned int *)(main_memory + count_memory);
   count_memory += subbox.maplength * sizeof(unsigned int);

@@ -638,6 +638,12 @@ extern char date_string[25];
 
 extern int *frag_pos, *indices, *indicesY, *sorted_pos, *group_ID, *linking_list;
 
+/* Dense inverse map of sorted_pos: pos_index[grid_position] = rank in sorted_pos,
+   or -1 if that grid position holds no stored particle. Sized at the full subbox
+   grid volume (subbox.Npart = Lgwbl[x]*Lgwbl[y]*Lgwbl[z]). Replaces the bsearch
+   in find_location() with an O(1) lookup. Carved in the fragmentation arena. */
+extern int *pos_index;
+
 extern unsigned int *frag_map, *frag_map_update;
 extern int map_to_be_used;
 

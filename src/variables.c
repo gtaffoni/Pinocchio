@@ -110,6 +110,7 @@ group_data *groups;
 char date_string[25];
 
 int *frag_pos,*indices,*indicesY,*sorted_pos,*group_ID,*linking_list;
+int *pos_index;
 unsigned int *frag_map, *frag_map_update;
 int map_to_be_used;
 double f_m, f_rm, espo, f_a, f_ra, f_200, sigmaD0;

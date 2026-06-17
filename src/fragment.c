@@ -653,20 +653,27 @@ void sort_and_organize(void)
     indicesY[indices[i]] = i;
   reorder_nofrag(indicesY, subbox.Nstored);
 
+  /* Rebuild the dense inverse map pos_index used by find_location().
+     This MUST be redone every time sorted_pos is (re)built — including the
+     repeated calls under RECOMPUTE_DISPLACEMENTS — so the map stays consistent
+     with sorted_pos. sorted_pos[r] is the grid position of the particle with
+     rank r; pos_index is its inverse: pos_index[grid_position] = r, or -1 if
+     no stored particle sits at that grid position. This yields the SAME rank
+     that bsearch returned in find_location(), so results are bit-identical.
+     pos_index has subbox.Npart entries (the full subbox grid volume); reset the
+     whole volume to -1 first, then populate the Nstored occupied positions. */
+  for (i = 0; i < (int)subbox.Npart; i++)
+    pos_index[i] = -1;
+  for (i = 0; i < subbox.Nstored; i++)
+  {
+    assert(sorted_pos[i] >= 0 && sorted_pos[i] < (int)subbox.Npart);
+    pos_index[sorted_pos[i]] = i;
+  }
+
   tmp = MPI_Wtime() - tmp;
   cputime.sort += tmp;
   if (!ThisTask)
     printf("[%s] Sorting done, total cputime = %14.6f\n", fdate(), tmp);
-}
-
-static int compare_search(const void *a, const void *b)
-{
-  if (*((int *)a) == *((int *)b))
-    return 0;
-  else if (*((int *)a) < *((int *)b))
-    return -1;
-  else
-    return 1;
 }
 
 /* reorders frag_pos and frag after they have been index-sorted */
@@ -731,15 +738,24 @@ void reorder_nofrag(int *ind, int n)
 
 int find_location(int i, int j, int k)
 {
-  /* this function finds the location in the frag and frag_pos vectors of a given particle */
+  /* This function finds the location (rank in sorted_pos / frag / frag_pos) of a
+     given particle identified by its grid coordinates.
+
+     O(1) dense-map lookup replacing the former O(log Nstored) bsearch over
+     sorted_pos. The dense inverse map pos_index[] is built in sort_and_organize()
+     and contains, for every grid position in [0, subbox.Npart), the rank of the
+     stored particle at that position, or -1 if none. The returned value is
+     EXACTLY the rank the bsearch returned (or -1), so the contract for all
+     callers (build_groups.c) is unchanged and results are bit-identical.
+
+     The bounds check on [0, subbox.Npart) reproduces the old behaviour where a
+     grid position outside the stored set returned -1, and keeps the indexing
+     safe (a dense array, unlike bsearch, has no implicit bound). */
 
   int pos = COORD_TO_INDEX(i, j, k, subbox.Lgwbl);
-  // i + (j + k*subbox.Lgwbl[_y_])*subbox.Lgwbl[_x_];
-  int *nn = bsearch((void *)&pos, (void *)sorted_pos, (size_t)subbox.Nstored, sizeof(int), compare_search);
-  if (nn != 0x0)
-    return nn - sorted_pos;
-  else
-    return -1; /* if the particle is not stored, it returns -1 */
+  if (pos < 0 || pos >= (int)subbox.Npart)
+    return -1;
+  return pos_index[pos]; /* rank r, or -1 if the particle is not stored */
 }
 
 int count_peaks(int *ngood)
