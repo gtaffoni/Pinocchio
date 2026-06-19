@@ -201,7 +201,17 @@ ifeq ($(DEBUG), YES)
 # -----------------------------------------------
 # - Debug option for multi task MPI run
 OPTIONS += -DMPI_ATTACH_DEBUGGER
-GPU_FLAG = -gpu=ccnative,debug,lineinfo -target=gpu -gpu=nomanaged 
+GPU_FLAG = -gpu=ccnative,debug,lineinfo -target=gpu -gpu=nomanaged
+endif
+
+ifeq ($(FRAG_INSTRUMENT), YES)
+# -----------------------------------------------
+# - Fragmentation diagnostic instrumentation (Metrics A-G).
+#   PURELY DIAGNOSTIC: does not alter the physics; with the flag OFF the
+#   frag_instrument translation unit is empty and the catalogs are bit-identical.
+#   Produces extra files pinocchio.<RunFlag>.{fraginstr,locality}.out
+#   Enable with:  make FRAG_INSTRUMENT=YES ...
+OPTIONS += -DFRAG_INSTRUMENT
 endif
 
 #######################################################

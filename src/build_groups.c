@@ -868,6 +868,10 @@ int build_groups(int Npeaks, double zstop, int first_call)
           counters[7]++;
         accrflag = 1;
         to_group = neigh[0];
+#ifdef FRAG_INSTRUMENT
+        /* record locality BEFORE accretion mutates the group mass/centroid */
+        fragi_record_accretion(to_group, ibox, jbox, kbox, iz, frag[iz].Fmax);
+#endif
         accretion(to_group, ibox, jbox, kbox, iz, frag[iz].Fmax);
 #ifdef FRAG_INSTRUMENT
         fragi_outcome = FRAGI_ACCRETE;
@@ -924,6 +928,9 @@ int build_groups(int Npeaks, double zstop, int first_call)
         }
         accrflag = 1;
         to_group = neigh[accgrp];
+#ifdef FRAG_INSTRUMENT
+        fragi_record_accretion(neigh[accgrp], ibox, jbox, kbox, iz, frag[iz].Fmax);
+#endif
         accretion(neigh[accgrp], ibox, jbox, kbox, iz, frag[iz].Fmax);
 #ifdef FRAG_INSTRUMENT
         fragi_outcome = FRAGI_ACCRETE;
@@ -964,12 +971,19 @@ int build_groups(int Npeaks, double zstop, int first_call)
                 counters[10]++;
               if (groups[neigh[ig1]].Mass > groups[neigh[ig2]].Mass)
               {
+#ifdef FRAG_INSTRUMENT
+                /* record locality BEFORE merge_groups mutates the progenitors */
+                fragi_record_merge(neigh[ig1], neigh[ig2], frag[iz].Fmax);
+#endif
                 merge_groups(neigh[ig1], neigh[ig2], frag[iz].Fmax);
                 large = neigh[ig1];
                 small = neigh[ig2];
               }
               else
               {
+#ifdef FRAG_INSTRUMENT
+                fragi_record_merge(neigh[ig2], neigh[ig1], frag[iz].Fmax);
+#endif
                 merge_groups(neigh[ig2], neigh[ig1], frag[iz].Fmax);
                 small = neigh[ig1];
                 large = neigh[ig2];
@@ -1233,6 +1247,14 @@ through the PLC since last time */
       /* halo catalog */
       if (write_catalog(iout))
         return 1;
+
+#ifdef FRAG_INSTRUMENT
+      /* LOCALITY Metric G: scan final halos at this output redshift. The group
+         state here corresponds exactly to outputs.F[iout] (same F used by
+         write_catalog), so q2x() places members at the correct Eulerian
+         positions. Read-only: never mutates groups/frag/linking_list. */
+      fragi_scan_final_halos(iout, outputs.F[iout]);
+#endif
 
       /* halo mass function */
       if (compute_mf(iout))

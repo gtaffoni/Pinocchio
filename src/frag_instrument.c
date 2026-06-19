@@ -41,6 +41,10 @@ int            fragi_nrecs = 0;
 int            fragi_cap = 0;
 fragi_counters fragi_ctr;
 
+/* per-output-redshift locality histograms (Metrics E/F/G) */
+fragi_zslice fragi_z[FRAGI_MAXZ];
+int          fragi_nz = 0;
+
 /* Window widths probed by Metric B. */
 static const int fragi_windows[] = {64, 256, 1024, 4096, 16384, 65536};
 #define FRAGI_NWIN ((int)(sizeof(fragi_windows) / sizeof(fragi_windows[0])))
@@ -62,6 +66,13 @@ void fragi_init(int capacity)
     }
   }
   memset(&fragi_ctr, 0, sizeof(fragi_ctr));
+
+  /* reset locality histograms (Metrics E/F/G).  NOTE: fragi_init() is called
+     only on the FIRST entry into build_groups (first_call); a PLC/segment
+     pause-resume keeps the accumulated histograms, which is what we want
+     because accretion/merge events span the whole run. */
+  memset(fragi_z, 0, sizeof(fragi_z));
+  fragi_nz = 0;
 }
 
 void fragi_free(void)
@@ -218,6 +229,410 @@ static double fragi_conflict_free_fraction(int W)
   }
 
   return (total > 0) ? (double)conflict_free / (double)total : 0.0;
+}
+
+/* ======================================================================
+ *  LOCALITY METRICS (E, F, G) implementation
+ * ====================================================================== */
+
+/* Bin a value into [0,N) given [lo,hi); returns -1 if below lo, N if >= hi. */
+static inline int fragi_bin(double v, double lo, double hi, int N)
+{
+  if (v < lo)
+    return -1;
+  int b = (int)((v - lo) / (hi - lo) * (double)N);
+  if (b < 0)
+    return -1;
+  if (b >= N)
+    return N;
+  return b;
+}
+
+/* Fold one (M_phys, distance[Mpc/h], weight_mass) sample into a 2-D hist. */
+static void fragi_hist2d_add(fragi_hist2d *h, double M_phys, double dist_mpc,
+                             double wmass)
+{
+  double lm = log10(M_phys > 0.0 ? M_phys : 1.0);
+  int mb = fragi_bin(lm, FRAGI_LM_MIN, FRAGI_LM_MAX, FRAGI_NM);
+  if (mb < 0)
+    mb = 0;
+  if (mb >= FRAGI_NM)
+    mb = FRAGI_NM - 1;
+
+  int db = fragi_bin(dist_mpc, 0.0, FRAGI_DMAX, FRAGI_ND);
+  h->n++;
+  if (db < 0)
+    db = 0; /* negative distance impossible, clamp defensively */
+  if (db >= FRAGI_ND)
+  {
+    h->overflow_cnt += 1.0;
+    h->overflow_mas += wmass;
+    db = FRAGI_ND - 1;
+  }
+  h->cnt[mb][db] += 1.0;
+  h->mas[mb][db] += wmass;
+}
+
+/* Map an event's collapse proxy Fmax to the output-redshift slice it belongs
+   to: the interval (outputs.F[iout], outputs.F[iout-1]] in F = 1+z, i.e. the
+   assembly that happened on the way DOWN to output iout.  Events collapsing
+   before the first output (Fmax > outputs.F[0]) are folded into slice 0.
+   Returns a pointer to the (lazily initialised) slice, or NULL if none. */
+static fragi_zslice *fragi_slice_for_F(double Fmax)
+{
+  int iout = -1;
+  /* outputs.F is sorted DESCENDING (high z first): F[0] > F[1] > ... .
+     find the first output whose F is <= Fmax (the event is still "above"
+     that output redshift). */
+  for (int i = 0; i < outputs.n && i < FRAGI_MAXZ; i++)
+  {
+    if (Fmax >= outputs.F[i])
+    {
+      iout = i;
+      break;
+    }
+  }
+  if (iout < 0)
+    iout = (outputs.n < FRAGI_MAXZ ? outputs.n : FRAGI_MAXZ) - 1; /* below last output */
+  if (iout < 0)
+    return NULL;
+
+  fragi_zslice *s = &fragi_z[iout];
+  if (!s->used)
+  {
+    s->z = outputs.z[iout];
+    s->used = 1;
+    if (iout + 1 > fragi_nz)
+      fragi_nz = iout + 1;
+  }
+  return s;
+}
+
+/* Decode the global Lagrangian grid coordinates of a group peak from its
+   name (= COORD_TO_INDEX on MyGrids[0].GSglobal). */
+static void fragi_peak_global_coords(unsigned long long name, int *gi, int *gj,
+                                     int *gk)
+{
+  long long L0 = (long long)MyGrids[0].GSglobal[_z_];
+  long long L1 = (long long)MyGrids[0].GSglobal[_y_];
+  long long idx = (long long)name;
+  *gk = (int)(idx % L0);
+  long long kk = idx / L0;
+  *gj = (int)(kk % L1);
+  *gi = (int)(kk / L1);
+}
+
+/* PBC-corrected 1-D separation on the GLOBAL Lagrangian grid (grid units). */
+static inline double fragi_lag_sep(int a, int b, int Lglob)
+{
+  int d = a - b;
+  if (d > Lglob / 2)
+    d -= Lglob;
+  if (d < -Lglob / 2)
+    d += Lglob;
+  return (double)d;
+}
+
+/* Subbox Lagrangian coords -> global Lagrangian coords (wrapped). */
+static inline int fragi_sub_to_glob(int sub, int stabl, int Lglob)
+{
+  return ((sub + stabl) % Lglob + Lglob) % Lglob;
+}
+
+/* Squared Eulerian distance (grid units) between a particle (i,j,k,ind) and a
+   group centroid, using the production q2x at collapse time F.  This is PURE
+   read-only geometry; we snapshot and restore the Metric C read-only counters
+   (n_q2x, n_distance) so the Amdahl accounting is not perturbed by the
+   instrumentation's own recomputation. */
+static double fragi_particle_group_eul_d2(int i, int j, int k, int ind,
+                                          int grp, double F)
+{
+  uint64_t s_q2x = fragi_ctr.n_q2x;
+  uint64_t s_dist = fragi_ctr.n_distance;
+  uint64_t s_vir = fragi_ctr.n_virial;
+
+  pos_data p, g;
+  set_point(i, j, k, ind, (PRODFLOAT)F, &p);
+  set_obj(grp, (PRODFLOAT)F, &g);
+
+  double d2 = 0.0;
+  for (int c = 0; c < 3; c++)
+  {
+    double d = (double)distance(c, &p, &g);
+    d2 += d * d;
+  }
+
+  fragi_ctr.n_q2x = s_q2x;
+  fragi_ctr.n_distance = s_dist;
+  fragi_ctr.n_virial = s_vir;
+  return d2;
+}
+
+/* Squared Eulerian distance (grid units) between two group centroids. */
+static double fragi_group_group_eul_d2(int g1, int g2, double F)
+{
+  uint64_t s_q2x = fragi_ctr.n_q2x;
+  uint64_t s_dist = fragi_ctr.n_distance;
+  uint64_t s_vir = fragi_ctr.n_virial;
+
+  pos_data a, b;
+  set_obj(g1, (PRODFLOAT)F, &a);
+  set_obj(g2, (PRODFLOAT)F, &b);
+
+  double d2 = 0.0;
+  for (int c = 0; c < 3; c++)
+  {
+    double d = (double)distance(c, &a, &b);
+    d2 += d * d;
+  }
+
+  fragi_ctr.n_q2x = s_q2x;
+  fragi_ctr.n_distance = s_dist;
+  fragi_ctr.n_virial = s_vir;
+  return d2;
+}
+
+/* Capture radius (Mpc/h) of a group of given mass at F.  virial() returns the
+   SQUARED capture radius in grid units; we snapshot/restore n_virial. */
+static double fragi_rcap_mpc(int mass, double F, int flag)
+{
+  uint64_t s_vir = fragi_ctr.n_virial;
+  double r2 = (double)virial(mass, (PRODFLOAT)F, flag);
+  fragi_ctr.n_virial = s_vir;
+  return sqrt(r2 > 0.0 ? r2 : 0.0) * params.InterPartDist;
+}
+
+void fragi_record_accretion(int grp, int ib, int jb, int kb, int ind,
+                            double Fmax)
+{
+  fragi_zslice *s = fragi_slice_for_F(Fmax);
+  if (s == NULL)
+    return;
+
+  /* mass of the target group BEFORE this particle is accreted */
+  int M_before = groups[grp].Mass;
+  double M_phys = (double)M_before * params.ParticleMass;
+  double IPD = params.InterPartDist;
+
+  /* capture radius for accretion (flag=1) */
+  double r_cap = fragi_rcap_mpc(M_before, Fmax, 1);
+
+  /* Eulerian distance particle <-> centroid */
+  double d2 = fragi_particle_group_eul_d2(ib, jb, kb, ind, grp, Fmax);
+  double d_eul = sqrt(d2) * IPD;
+
+  /* Lagrangian distance: accreting particle (global coords) <-> peak */
+  int pgi, pgj, pgk;
+  fragi_peak_global_coords(groups[grp].name, &pgi, &pgj, &pgk);
+  int agi = fragi_sub_to_glob(ib, subbox.stabl[_x_], (int)MyGrids[0].GSglobal[_x_]);
+  int agj = fragi_sub_to_glob(jb, subbox.stabl[_y_], (int)MyGrids[0].GSglobal[_y_]);
+  int agk = fragi_sub_to_glob(kb, subbox.stabl[_z_], (int)MyGrids[0].GSglobal[_z_]);
+  double dlx = fragi_lag_sep(agi, pgi, (int)MyGrids[0].GSglobal[_x_]);
+  double dly = fragi_lag_sep(agj, pgj, (int)MyGrids[0].GSglobal[_y_]);
+  double dlz = fragi_lag_sep(agk, pgk, (int)MyGrids[0].GSglobal[_z_]);
+  double d_lag = sqrt(dlx * dlx + dly * dly + dlz * dlz) * IPD;
+
+  /* one particle of mass ParticleMass is accreted: mass weight = ParticleMass.
+     We histogram against the group mass M_phys (the "host" mass). */
+  double wmass = params.ParticleMass;
+  fragi_hist2d_add(&s->acc_dlag, M_phys, d_lag, wmass);
+  fragi_hist2d_add(&s->acc_deul, M_phys, d_eul, wmass);
+  fragi_hist2d_add(&s->acc_rcap, M_phys, r_cap, wmass);
+}
+
+void fragi_record_merge(int grp_large, int grp_small, double Fmax)
+{
+  fragi_zslice *s = fragi_slice_for_F(Fmax);
+  if (s == NULL)
+    return;
+
+  int M1 = groups[grp_large].Mass;
+  int M2 = groups[grp_small].Mass;
+  double M_phys = (double)(M1 + M2) * params.ParticleMass;
+  double IPD = params.InterPartDist;
+
+  /* max virial (merging flag=0) of the two progenitors */
+  double rv1 = fragi_rcap_mpc(M1, Fmax, 0);
+  double rv2 = fragi_rcap_mpc(M2, Fmax, 0);
+  double rvir_max = (rv1 > rv2 ? rv1 : rv2);
+
+  /* Eulerian centroid-centroid distance */
+  double d2 = fragi_group_group_eul_d2(grp_large, grp_small, Fmax);
+  double d_eul = sqrt(d2) * IPD;
+
+  /* Lagrangian peak-peak distance */
+  int gi1, gj1, gk1, gi2, gj2, gk2;
+  fragi_peak_global_coords(groups[grp_large].name, &gi1, &gj1, &gk1);
+  fragi_peak_global_coords(groups[grp_small].name, &gi2, &gj2, &gk2);
+  double dlx = fragi_lag_sep(gi1, gi2, (int)MyGrids[0].GSglobal[_x_]);
+  double dly = fragi_lag_sep(gj1, gj2, (int)MyGrids[0].GSglobal[_y_]);
+  double dlz = fragi_lag_sep(gk1, gk2, (int)MyGrids[0].GSglobal[_z_]);
+  double d_lag = sqrt(dlx * dlx + dly * dly + dlz * dlz) * IPD;
+
+  double wmass = (double)M2 * params.ParticleMass; /* mass brought in by merge */
+  fragi_hist2d_add(&s->mrg_dlag, M_phys, d_lag, wmass);
+  fragi_hist2d_add(&s->mrg_deul, M_phys, d_eul, wmass);
+  fragi_hist2d_add(&s->mrg_rvir, M_phys, rvir_max, wmass);
+}
+
+void fragi_scan_final_halos(int iout, double Fout)
+{
+  if (iout < 0 || iout >= FRAGI_MAXZ)
+    return;
+  fragi_zslice *s = &fragi_z[iout];
+  if (!s->used)
+  {
+    s->z = outputs.z[iout];
+    s->used = 1;
+    if (iout + 1 > fragi_nz)
+      fragi_nz = iout + 1;
+  }
+
+  double IPD = params.InterPartDist;
+  int Lgx = (int)MyGrids[0].GSglobal[_x_];
+  int Lgy = (int)MyGrids[0].GSglobal[_y_];
+  int Lgz = (int)MyGrids[0].GSglobal[_z_];
+
+  /* iterate over all good, above-threshold halos at this output */
+  for (int g = FILAMENT + 1; g <= ngroups; g++)
+  {
+    if (!(groups[g].point >= 0 && groups[g].good &&
+          groups[g].Mass >= params.MinHaloMass))
+      continue;
+
+    int M_halo = groups[g].Mass;
+    double M_phys = (double)M_halo * params.ParticleMass;
+
+    /* peak (centre) reference points */
+    int pgi, pgj, pgk;
+    fragi_peak_global_coords(groups[g].name, &pgi, &pgj, &pgk);
+
+    /* group centroid in Eulerian space (grid units, sub-box frame) */
+    pos_data cen;
+    {
+      uint64_t s_q2x = fragi_ctr.n_q2x;
+      set_obj(g, (PRODFLOAT)Fout, &cen);
+      fragi_ctr.n_q2x = s_q2x;
+    }
+    double cen_eul[3];
+    {
+      uint64_t s_q2x = fragi_ctr.n_q2x;
+      for (int c = 0; c < 3; c++)
+        cen_eul[c] = (double)q2x(c, &cen, subbox.pbc[c],
+                                 (double)subbox.Lgwbl[c], ORDER_FOR_CATALOG);
+      fragi_ctr.n_q2x = s_q2x;
+    }
+
+    double max_lag = 0.0, max_eul = 0.0;
+    double sum_lag2 = 0.0, sum_eul2 = 0.0; /* mass-weighted (each member = 1) */
+    long nmemb = 0;
+
+    /* walk the linking list of this halo */
+    int start = groups[g].point;
+    int i1 = start;
+    do
+    {
+      /* member subbox Lagrangian coords.  The linking-list index i1 is a
+         frag[] array index; the SUBBOX grid linear position of that particle
+         is frag_pos[i1] in default fragmentation (the loop uses exactly this
+         at the top of build_groups), and is i1 itself in classic
+         fragmentation.  i1 stays the correct 'ind' for set_point/frag[]. */
+      int mi, mj, mk;
+#ifdef CLASSIC_FRAGMENTATION
+      INDEX_TO_COORD(i1, mi, mj, mk, subbox.Lgwbl);
+#else
+      INDEX_TO_COORD(frag_pos[i1], mi, mj, mk, subbox.Lgwbl);
+#endif
+
+      /* --- Lagrangian extension: member global coords vs peak --- */
+      int mgi = fragi_sub_to_glob(mi, subbox.stabl[_x_], Lgx);
+      int mgj = fragi_sub_to_glob(mj, subbox.stabl[_y_], Lgy);
+      int mgk = fragi_sub_to_glob(mk, subbox.stabl[_z_], Lgz);
+      double dlx = fragi_lag_sep(mgi, pgi, Lgx);
+      double dly = fragi_lag_sep(mgj, pgj, Lgy);
+      double dlz = fragi_lag_sep(mgk, pgk, Lgz);
+      double dl2 = dlx * dlx + dly * dly + dlz * dlz;
+      double dl = sqrt(dl2) * IPD;
+      if (dl > max_lag)
+        max_lag = dl;
+      sum_lag2 += dl2;
+
+      /* --- Eulerian extension: member Eulerian pos vs centroid --- */
+      pos_data mp;
+      double meul[3];
+      {
+        uint64_t s_q2x = fragi_ctr.n_q2x;
+        set_point(mi, mj, mk, i1, (PRODFLOAT)Fout, &mp);
+        for (int c = 0; c < 3; c++)
+          meul[c] = (double)q2x(c, &mp, subbox.pbc[c],
+                                (double)subbox.Lgwbl[c], ORDER_FOR_CATALOG);
+        fragi_ctr.n_q2x = s_q2x;
+      }
+      double de2 = 0.0;
+      for (int c = 0; c < 3; c++)
+      {
+        double d = meul[c] - cen_eul[c];
+        if (subbox.pbc[c])
+        {
+          double halfL = subbox.Lgwbl[c] / 2.0;
+          if (d > halfL)
+            d -= subbox.Lgwbl[c];
+          if (d < -halfL)
+            d += subbox.Lgwbl[c];
+        }
+        de2 += d * d;
+      }
+      double de = sqrt(de2) * IPD;
+      if (de > max_eul)
+        max_eul = de;
+      sum_eul2 += de2;
+
+      nmemb++;
+      i1 = linking_list[i1];
+    } while (i1 != start && nmemb <= M_halo + 1);
+
+    double rms_lag = (nmemb > 0 ? sqrt(sum_lag2 / (double)nmemb) * IPD : 0.0);
+    double rms_eul = (nmemb > 0 ? sqrt(sum_eul2 / (double)nmemb) * IPD : 0.0);
+    double r_cap = fragi_rcap_mpc(M_halo, Fout, 1);
+
+    fragi_hist2d_add(&s->halo_extlag, M_phys, max_lag, M_phys);
+    fragi_hist2d_add(&s->halo_exteul, M_phys, max_eul, M_phys);
+    fragi_hist2d_add(&s->halo_rmslag, M_phys, rms_lag, M_phys);
+    fragi_hist2d_add(&s->halo_rmseul, M_phys, rms_eul, M_phys);
+
+    if (M_phys > s->Mmax_phys)
+    {
+      s->Mmax_phys = M_phys;
+      s->Mmax_extlag = max_lag;
+      s->Mmax_exteul = max_eul;
+      s->Mmax_rcap = r_cap;
+    }
+  }
+}
+
+/* dump one 2-D histogram in a self-describing block */
+static void fragi_dump_hist2d(FILE *fp, const char *tag, int iout, double z,
+                              const fragi_hist2d *h)
+{
+  fprintf(fp,
+          "# %s  iout=%d  z=%.4f  n_events=%llu  overflow_cnt=%.0f "
+          "overflow_mass=%.6e\n",
+          tag, iout, z, (unsigned long long)h->n, h->overflow_cnt,
+          h->overflow_mas);
+  fprintf(fp, "# columns: tag iout mbin dbin logM_center dist_center cnt mass\n");
+  for (int mb = 0; mb < FRAGI_NM; mb++)
+  {
+    double lm = FRAGI_LM_MIN +
+                ((double)mb + 0.5) * (FRAGI_LM_MAX - FRAGI_LM_MIN) / FRAGI_NM;
+    for (int db = 0; db < FRAGI_ND; db++)
+    {
+      if (h->cnt[mb][db] == 0.0 && h->mas[mb][db] == 0.0)
+        continue; /* sparse: skip empty cells to keep the file small */
+      double dc = ((double)db + 0.5) * FRAGI_DMAX / FRAGI_ND;
+      fprintf(fp, "%s %d %d %d %8.4f %8.4f %.0f %.8e\n", tag, iout, mb, db, lm,
+              dc, h->cnt[mb][db], h->mas[mb][db]);
+    }
+  }
 }
 
 void fragi_report(void)
@@ -438,6 +853,89 @@ void fragi_report(void)
 
   if (ThisTask == 0)
     printf("[FRAG_INSTRUMENT] wrote diagnostics to %s\n", fname);
+
+  /* ----------------------------------------------------------------------
+     LOCALITY FILE (Metrics E/F/G): pinocchio.<RunFlag>.locality.out
+     All distances in Mpc/h, masses in Msun/h.
+     -------------------------------------------------------------------- */
+  char lname[1024];
+  if (ThisTask == 0)
+    snprintf(lname, sizeof(lname), "pinocchio.%s.locality.out", params.RunFlag);
+  else
+    snprintf(lname, sizeof(lname), "pinocchio.%s.locality.task%d.out",
+             params.RunFlag, ThisTask);
+
+  FILE *lp = fopen(lname, "w");
+  if (lp == NULL)
+  {
+    fprintf(stderr, "[FRAG_INSTRUMENT] could not open %s for writing\n", lname);
+    return;
+  }
+
+  fprintf(lp, "# PINOCCHIO fragmentation LOCALITY diagnostics\n");
+  fprintf(lp, "# RunFlag=%s  ThisTask=%d  NTasks=%d\n", params.RunFlag, ThisTask,
+          NTasks);
+  fprintf(lp, "# InterPartDist=%.8f Mpc/h   ParticleMass=%.8e Msun/h\n",
+          params.InterPartDist, params.ParticleMass);
+  fprintf(lp, "# BoxSize=%.4f  GridSize=%lld  Delta_g=%.4f\n",
+          params.BoxSize, (long long)MyGrids[0].GSglobal[_x_],
+          params.InterPartDist);
+  fprintf(lp, "# n_output_slices=%d\n", fragi_nz);
+  fprintf(lp, "#\n");
+  fprintf(lp, "# UNITS: all distances Mpc/h, all masses Msun/h.\n");
+  fprintf(lp, "# Mass axis: log10(M/Msun_h) in [%.1f,%.1f], %d bins (%.4f dex).\n",
+          FRAGI_LM_MIN, FRAGI_LM_MAX, FRAGI_NM,
+          (FRAGI_LM_MAX - FRAGI_LM_MIN) / FRAGI_NM);
+  fprintf(lp, "# Dist axis: linear [0,%.1f] Mpc/h, %d bins (%.4f Mpc/h).\n",
+          FRAGI_DMAX, FRAGI_ND, FRAGI_DMAX / FRAGI_ND);
+  fprintf(lp, "#\n");
+  fprintf(lp, "# Histogram tags (each line: TAG iout mbin dbin logM dist cnt mass):\n");
+  fprintf(lp, "#   ACC_DLAG/ACC_DEUL/ACC_RCAP : accretion events, host-mass x\n");
+  fprintf(lp, "#       {Lagrangian dist, Eulerian dist, accretion capture radius}\n");
+  fprintf(lp, "#   MRG_DLAG/MRG_DEUL/MRG_RVIR : merge events, (M1+M2) x\n");
+  fprintf(lp, "#       {peak-peak Lag dist, centroid-centroid Eul dist, max rvir}\n");
+  fprintf(lp, "#   HALO_EXTLAG/HALO_EXTEUL : final halo M x max member extension\n");
+  fprintf(lp, "#       (Lagrangian / Eulerian)\n");
+  fprintf(lp, "#   HALO_RMSLAG/HALO_RMSEUL : final halo M x mass-weighted rms ext\n");
+  fprintf(lp, "# 'mass' column = mass weight (accreted/merged/halo mass, Msun/h).\n");
+  fprintf(lp, "# Empty (cnt==0 && mass==0) cells are omitted (sparse format).\n");
+  fprintf(lp, "#\n");
+
+  /* per-slice scalars */
+  fprintf(lp, "# SCALARS per output slice: SCAL iout z Mmax_phys Mmax_extlag "
+              "Mmax_exteul Mmax_rcap\n");
+  for (int i = 0; i < fragi_nz; i++)
+  {
+    if (!fragi_z[i].used)
+      continue;
+    fprintf(lp, "SCAL %d %.4f %.8e %.6f %.6f %.6f\n", i, fragi_z[i].z,
+            fragi_z[i].Mmax_phys, fragi_z[i].Mmax_extlag, fragi_z[i].Mmax_exteul,
+            fragi_z[i].Mmax_rcap);
+  }
+  fprintf(lp, "#\n");
+
+  for (int i = 0; i < fragi_nz; i++)
+  {
+    fragi_zslice *s = &fragi_z[i];
+    if (!s->used)
+      continue;
+    fprintf(lp, "############ output slice iout=%d  z=%.4f ############\n", i,
+            s->z);
+    fragi_dump_hist2d(lp, "ACC_DLAG", i, s->z, &s->acc_dlag);
+    fragi_dump_hist2d(lp, "ACC_DEUL", i, s->z, &s->acc_deul);
+    fragi_dump_hist2d(lp, "ACC_RCAP", i, s->z, &s->acc_rcap);
+    fragi_dump_hist2d(lp, "MRG_DLAG", i, s->z, &s->mrg_dlag);
+    fragi_dump_hist2d(lp, "MRG_DEUL", i, s->z, &s->mrg_deul);
+    fragi_dump_hist2d(lp, "MRG_RVIR", i, s->z, &s->mrg_rvir);
+    fragi_dump_hist2d(lp, "HALO_EXTLAG", i, s->z, &s->halo_extlag);
+    fragi_dump_hist2d(lp, "HALO_EXTEUL", i, s->z, &s->halo_exteul);
+    fragi_dump_hist2d(lp, "HALO_RMSLAG", i, s->z, &s->halo_rmslag);
+    fragi_dump_hist2d(lp, "HALO_RMSEUL", i, s->z, &s->halo_rmseul);
+  }
+
+  fclose(lp);
+  if (ThisTask == 0)
+    printf("[FRAG_INSTRUMENT] wrote locality diagnostics to %s\n", lname);
 }
 
 #endif /* FRAG_INSTRUMENT */
