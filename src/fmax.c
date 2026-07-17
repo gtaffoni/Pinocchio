@@ -147,7 +147,24 @@ End of cycle on smoothing radii
     MPI_Barrier(MPI_COMM_WORLD);
   }
 
-  #if defined(CUSTOM_INTERPOLATION) || defined(GPU_OMP) 
+#if defined(GPU_OMP_FULL)
+  /* Unico trasferimento device->host dei prodotti collapse-time (lettura c):
+     gpu_products ha accumulato il max su tutti gli smoothing radii sul device;
+     lo scarichiamo una sola volta qui, prima della frammentazione (host). */
+  {
+    const unsigned int total_size = MyGrids[0].total_local_size;
+    #pragma omp target update from(gpu_products.Rmax[0:total_size], \
+                                   gpu_products.Fmax[0:total_size]) device(devID)
+    #pragma omp parallel for
+    for (unsigned int index=0 ; index<total_size ; index++)
+      {
+        products[index].Rmax = gpu_products.Rmax[index];
+        products[index].Fmax = gpu_products.Fmax[index];
+      }
+  }
+#endif
+
+  #if defined(CUSTOM_INTERPOLATION) || defined(GPU_OMP)
   custom_cubic_spline_free(host_spline);
 
 #endif // defined(CUSTOM_INTERPOLATION) || defined(GPU_OMP)

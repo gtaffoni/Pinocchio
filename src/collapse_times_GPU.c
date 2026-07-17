@@ -514,11 +514,12 @@ int compute_collapse_times_gpu(int ismooth)
       }
   } // omp parallel
 
-  #elif defined(GPU_OMP_FULL) 
-  
-  #pragma omp target update from(gpu_products.Rmax[0:total_size], \
-                                 gpu_products.Fmax[0:total_size]) device(devID)
-  
+  #elif defined(GPU_OMP_FULL)
+
+  /* NB (lettura c): il transfer device->host di gpu_products.Fmax/Rmax e'
+     rimandato a un unico punto in compute_fmax(), dopo il loop sugli
+     smoothing radii. gpu_products resta device-resident e accumula il max
+     sul device attraverso tutti i radii, senza toccare l'host qui. */
   gputime.memory_transfer.collapse_times += (MPI_Wtime() - tmp);
 
   /* CPU collapse time */	
@@ -527,14 +528,7 @@ int compute_collapse_times_gpu(int ismooth)
   /* PMT measures */
   PMT_CPU_STOP("collapse_time_CPU", ThisTask);
   PMT_GPU_STOP("collapse_time_GPU", devID, ThisTask);
-  
-  #pragma omp parallel for
-  for (unsigned int index=0 ; index<total_size ; index++)
-    {
-      products[index].Rmax = gpu_products.Rmax[index];
-      products[index].Fmax = gpu_products.Fmax[index];
-    }
-  
+
   #endif // end GPU_OMP_FULL
   
   /* ------------- Updates cpu collapse time for a single threads -----------------------------*/
