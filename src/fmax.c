@@ -267,6 +267,16 @@ End of cycle on smoothing radii
 #endif // CT_TABLE
 #endif // FULL_GPU_OMP
 
+#if defined(GPU_OMP_FULL)
+  /* kdensity non serve piu' sul device dopo le derivate seconde: liberiamo il
+     mapping prima di compute_displacements, che usa kdensity sul host (path
+     prime-derivate ancora su CPU in questa fase). */
+  for (int igrid = 0; igrid < Ngrids; igrid++)
+    {
+      #pragma omp target exit data map(delete: kdensity[igrid][0:MyGrids[igrid].total_local_size_fft]) device(devID)
+    }
+#endif
+
   /********************************
    * COMPUTATION OF DISPLACEMENTS *
    ********************************/

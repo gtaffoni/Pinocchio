@@ -201,8 +201,19 @@ int initialization()
 
   /* generation of initial density field */
   if (!params.ReadProductsFromDumps) /* no generation if products are read from dumps */
-    if (generate_densities())
-      return 1;
+    {
+      if (generate_densities())
+	return 1;
+
+#if defined(GPU_OMP_FULL)
+      /* kdensity device-resident (lettura b, fase 1): un solo upload host->device
+	 subito dopo GenIC. kdensity resta read-only sul device durante fmax. */
+      for (int igrid = 0; igrid < Ngrids; igrid++)
+	{
+	  #pragma omp target update to(kdensity[igrid][0:MyGrids[igrid].total_local_size_fft]) device(devID)
+	}
+#endif
+    }
 
   cputime.init = MPI_Wtime() - cputime.init;
 

@@ -729,10 +729,23 @@ int allocate_main_memory()
   #pragma omp target enter data map(alloc: second_derivatives[0: count_second_derivatives]) device(devID)
 
   // Check if the 2D array part is present on the GPU
-  if (!omp_target_is_present(second_derivatives, devID)) 
+  if (!omp_target_is_present(second_derivatives, devID))
   {
     printf("ERROR: second_derivatives is not present on the device!\n");
     return -1;
+  }
+
+  /* kdensity device-resident (lettura b, fase 1): mappato alloc qui, caricato
+     una volta dopo generate_densities (initialization.c). Resta read-only sul
+     device durante il calcolo delle derivate seconde. */
+  for (igrid=0; igrid<Ngrids; igrid++)
+  {
+    #pragma omp target enter data map(alloc: kdensity[igrid][0:MyGrids[igrid].total_local_size_fft]) device(devID)
+    if (!omp_target_is_present(kdensity[igrid], devID))
+    {
+      printf("ERROR: kdensity[%d] is not present on the device!\n", igrid);
+      return -1;
+    }
   }
 
 #endif
