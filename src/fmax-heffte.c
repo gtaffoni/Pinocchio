@@ -387,10 +387,11 @@ int compute_derivative(int ThisGrid, int first_derivative, int second_derivative
 #ifdef GPU_OMP_FULL
   if (kspace_device_path)
     {
-      /* Device path: k-space multiply on GPU for the SECOND derivatives only.
-         kspace_device_path==1 implies ScaleDep.order==0 => growth_rate==1.0 and no
-         GrowingMode call.  cvector_fft[ThisGrid] is device-resident: hoist to a
-         local pointer and reference it directly inside the target region (same
+      /* Device path: k-space multiply on GPU.  Handles the SECOND derivatives
+         (order==0, growth_rate==1.0) AND, when SCALE_DEPENDENT is off, the
+         displacement FIRST derivatives (order 1..4, scalar growth_rate computed
+         once on the host below).  cvector_fft[ThisGrid] is device-resident: hoist
+         to a local pointer and reference it directly inside the target region (same
          attachment as the validated collapse kernel; NO use_device_addr).  The flat
          index e equals index/2 of the host triple loop.  Scalars captured by value;
          indices are long to avoid the host loop's pre-existing int overflow. */
@@ -403,9 +404,25 @@ int compute_derivative(int ThisGrid, int first_derivative, int second_derivative
       const int Nhx = Nhalf[_x_], Nhy = Nhalf[_y_], Nhz = Nhalf[_z_];
       const double knx = knorm[_x_], kny = knorm[_y_], knz = knorm[_z_];
       const int fd = first_derivative, sd = second_derivative, sw = swap;
+      /* growth_rate is a SCALAR: SCALE_DEPENDENT is off, so GrowingMode(z,k) is
+         k-independent and is evaluated once on the host (order==0 => 1.0, keeping
+         the second-derivatives result bit-for-bit).  Under SCALE_DEPENDENT the
+         growth is k-dependent and the order>0 device path is compiled out
+         (compute_first_derivatives), so this is only reached with order==0. */
+      double growth_rate_loc = 1.0;
+#if !defined(SCALE_DEPENDENT)
+      switch (ScaleDep.order)
+	{
+	case 1:  growth_rate_loc = GrowingMode       (ScaleDep.redshift, 0.0); break;
+	case 2:  growth_rate_loc = GrowingMode_2LPT  (ScaleDep.redshift, 0.0); break;
+	case 3:  growth_rate_loc = GrowingMode_3LPT_1(ScaleDep.redshift, 0.0); break;
+	case 4:  growth_rate_loc = GrowingMode_3LPT_2(ScaleDep.redshift, 0.0); break;
+	default: growth_rate_loc = 1.0;                                       break;
+	}
+#endif
 
       #pragma omp target teams distribute parallel for device(devID)		\
-	firstprivate(Rsmooth_loc, lx, ly, lz, total_k, sx, sy, sz,		\
+	firstprivate(Rsmooth_loc, growth_rate_loc, lx, ly, lz, total_k, sx, sy, sz, \
 		     Nx, Ny, Nz, Nhx, Nhy, Nhz, knx, kny, knz, fd, sd, sw)
       for (long e = 0; e < total_k; e++)
 	{
@@ -436,7 +453,7 @@ int compute_derivative(int ThisGrid, int first_derivative, int second_derivative
 	      diff_comp[2] = k_y;
 	      diff_comp[3] = k_z;
 	      const double green = greens_function(diff_comp, k_squared, fd, sd);
-	      const double factor = green * smoothing;   /* growth_rate == 1.0 */
+	      const double factor = green * smoothing * growth_rate_loc;
 	      cv[e].real *= factor;
 	      cv[e].imag *= factor;
 	    }
@@ -752,6 +769,17 @@ void write_from_rvector(int ThisGrid, double * restrict vector)
 void write_from_rvector_to_products(int ThisGrid, int ia, int order)
 {
   /* writes the results of a (first) derivative to the corresponding products */
+#if defined(GPU_OMP_FULL) && !defined(SCALE_DEPENDENT)
+  if (kspace_device_path)
+    {
+      /* b2 device path: reverse_transform_device_only left rvector_fft on the
+         device (no B4 'update from').  products.Vel* are host-consumed (snapshot,
+         fragmentation), so materialise rvector_fft on the host here, then fall
+         through to the unchanged host loops that write products.  Single download,
+         the only host<->device boundary of the first-derivative path. */
+      #pragma omp target update from(rvector_fft[ThisGrid][0:MyGrids[ThisGrid].total_local_size]) device(devID)
+    }
+#endif
   switch (order)
     {
     case 1:

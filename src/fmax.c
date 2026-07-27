@@ -274,16 +274,6 @@ End of cycle on smoothing radii
 #endif // CT_TABLE
 #endif // FULL_GPU_OMP
 
-#if defined(GPU_OMP_FULL)
-  /* kdensity non serve piu' sul device dopo le derivate seconde: liberiamo il
-     mapping prima di compute_displacements, che usa kdensity sul host (path
-     prime-derivate ancora su CPU in questa fase). */
-  for (int igrid = 0; igrid < Ngrids; igrid++)
-    {
-      #pragma omp target exit data map(delete: kdensity[igrid][0:MyGrids[igrid].total_local_size_fft]) device(devID)
-    }
-#endif
-
   /********************************
    * COMPUTATION OF DISPLACEMENTS *
    ********************************/
@@ -298,6 +288,25 @@ End of cycle on smoothing radii
 
   if (compute_displacements(1, 0, ScaleDep.z[0]))
     return 1;
+
+#if defined(GPU_OMP_FULL)
+  /* b2: free kdensity and the kvector_* buffers from the device HERE, after
+     compute_displacements (the device first-derivative path read them on the
+     device) and BEFORE fragment_driver's reallocate_memory, which moves/reassigns
+     these host pointers under RECOMPUTE_DISPLACEMENTS and would leave the mappings
+     stale. */
+  for (int igrid = 0; igrid < Ngrids; igrid++)
+    {
+      #pragma omp target exit data map(delete: kdensity[igrid][0:MyGrids[igrid].total_local_size_fft]) device(devID)
+    }
+#if !defined(SCALE_DEPENDENT) && defined(TWO_LPT)
+  #pragma omp target exit data map(delete: kvector_2LPT[0:MyGrids[0].total_local_size_fft]) device(devID)
+#ifdef THREE_LPT
+  #pragma omp target exit data map(delete: kvector_3LPT_1[0:MyGrids[0].total_local_size_fft]) device(devID)
+  #pragma omp target exit data map(delete: kvector_3LPT_2[0:MyGrids[0].total_local_size_fft]) device(devID)
+#endif
+#endif
+#endif
 
   cputmp = MPI_Wtime() - cputmp;
   if (!ThisTask)
@@ -334,6 +343,16 @@ int compute_first_derivatives(double R, int ThisGrid, int order, double* vector)
   /* smoothing radius in grid units */
   Rsmooth = R / MyGrids[ThisGrid].CellSize;
 
+#if defined(GPU_OMP_FULL) && !defined(SCALE_DEPENDENT)
+  /* b2: device k-space path for the FIRST derivatives (Zeldovich order==1 and
+     2LPT/3LPT displacements order 2/3/4).  Compiled only when SCALE_DEPENDENT is
+     off (growth_rate is then a scalar, computed on the host in compute_derivative).
+     Input (kdensity / kvector_*) is device-resident in the fmax phase;
+     write_from_rvector_to_products downloads rvector back for products.Vel*.
+     Reset to 0 at EVERY return. */
+  kspace_device_path = 1;
+#endif
+
   for (int ia=1; ia<=3; ia++)
     {
 
@@ -345,7 +364,12 @@ int compute_first_derivatives(double R, int ThisGrid, int order, double* vector)
       timetmp += MPI_Wtime() - tmp;
 
       if (compute_derivative(ThisGrid,ia,0))
-	return 1;
+	{
+#if defined(GPU_OMP_FULL) && !defined(SCALE_DEPENDENT)
+	  kspace_device_path = 0;
+#endif
+	  return 1;
+	}
 
       tmp = MPI_Wtime();
       write_from_rvector_to_products(ThisGrid, ia-1, order);
@@ -353,6 +377,9 @@ int compute_first_derivatives(double R, int ThisGrid, int order, double* vector)
     }
 
   cputime.mem_transf += timetmp;
+#if defined(GPU_OMP_FULL) && !defined(SCALE_DEPENDENT)
+  kspace_device_path = 0;
+#endif
   return 0;
 }
 

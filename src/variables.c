@@ -83,9 +83,10 @@ double **rvector_fft;
 
 #ifdef GPU_OMP_FULL
 /* Runtime dispatch flag: 1 only for the duration of compute_second_derivatives
-   (GPU_OMP_FULL build), 0 everywhere else.  Selects the device k-space path in
-   write_in_cvector, compute_derivative, write_from_rvector and the
-   reverse_transform dispatch.  Set/reset only in compute_second_derivatives. */
+   (order==0, always) and compute_first_derivatives (order 1..4, only when
+   SCALE_DEPENDENT is off), 0 everywhere else.  Selects the device k-space path in
+   write_in_cvector, compute_derivative, write_from_rvector,
+   write_from_rvector_to_products and the reverse_transform dispatch. */
 int kspace_device_path = 0;
 #endif
 

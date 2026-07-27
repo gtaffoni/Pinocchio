@@ -748,6 +748,20 @@ int allocate_main_memory()
     }
   }
 
+#if !defined(SCALE_DEPENDENT) && defined(TWO_LPT)
+  /* b2: kvector_2LPT/3LPT_* device-resident so the first-derivative device path
+     (compute_first_derivatives, order 2/3/4) can read them in the write_in_cvector
+     kernel.  They alias source_2LPT/3LPT_* (same base address): map ONLY via the
+     kvector_ handle to avoid a double mapping.  Content is pushed with a
+     'target update to' after each write_from_cvector (LPT.c); freed in compute_fmax
+     before reallocate_memory. */
+  #pragma omp target enter data map(alloc: kvector_2LPT[0:MyGrids[0].total_local_size_fft]) device(devID)
+#ifdef THREE_LPT
+  #pragma omp target enter data map(alloc: kvector_3LPT_1[0:MyGrids[0].total_local_size_fft]) device(devID)
+  #pragma omp target enter data map(alloc: kvector_3LPT_2[0:MyGrids[0].total_local_size_fft]) device(devID)
+#endif
+#endif
+
 #endif
 
 //  for (igrid=0; igrid<Ngrids; igrid++)

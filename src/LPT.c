@@ -121,6 +121,11 @@ int compute_LPT_displacements(int compute_sources, double redshift)
       cputime.fft += time;
 
       write_from_cvector(0, kvector_2LPT);
+#if defined(GPU_OMP_FULL) && !defined(SCALE_DEPENDENT)
+      /* b2: push the freshly-computed k-space 2LPT source to the device so the
+         order==2 first-derivative device path reads kvector_2LPT directly. */
+      #pragma omp target update to(kvector_2LPT[0:MyGrids[0].total_local_size_fft]) device(devID)
+#endif
 
 #ifdef THREE_LPT
 
@@ -168,6 +173,9 @@ int compute_LPT_displacements(int compute_sources, double redshift)
       cputime.fft+=time;
 
       write_from_cvector(0, kvector_3LPT_1);
+#if defined(GPU_OMP_FULL) && !defined(SCALE_DEPENDENT)
+      #pragma omp target update to(kvector_3LPT_1[0:MyGrids[0].total_local_size_fft]) device(devID)
+#endif
 
 
       /* forward FFT for 3LPT_2 source */
@@ -184,6 +192,9 @@ int compute_LPT_displacements(int compute_sources, double redshift)
       cputime.fft+=time;
 
       write_from_cvector(0, kvector_3LPT_2);
+#if defined(GPU_OMP_FULL) && !defined(SCALE_DEPENDENT)
+      #pragma omp target update to(kvector_3LPT_2[0:MyGrids[0].total_local_size_fft]) device(devID)
+#endif
 
 #endif
     }
