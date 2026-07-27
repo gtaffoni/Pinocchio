@@ -373,6 +373,7 @@ extern gpu_second_derivatives_data gpu_second_derivatives;
 
 #if defined(GPU_OMP_FULL)
 // #pragma omp declare target(second_derivatives)
+extern int kspace_device_path;
 #endif
 extern double **VEL_for_displ;
 

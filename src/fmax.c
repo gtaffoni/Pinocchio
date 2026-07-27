@@ -198,6 +198,13 @@ End of cycle on smoothing radii
   for (int igrid=0 ; igrid<Ngrids ; igrid++)
     count_second_derivatives += (6 * MyGrids[igrid].total_local_size);
 
+  /* Materialise second_derivatives on the host BEFORE deleting the device copy.
+     The k-space device path (write_from_rvector kernel) wrote it only on the
+     device; the host copy is stale.  compute_displacements(1,0) below reads it on
+     the host (LPT sources) without recomputing.  This download replaces the old
+     per-radius B6 host->device push (now removed) and must precede the delete. */
+  #pragma omp target update from(second_derivatives[0: count_second_derivatives]) device(devID)
+
   #pragma omp target exit data map(delete: second_derivatives[0: count_second_derivatives]) device(devID)
   
   /*-------------------- Free GPU Splines and Smoothing -------------------------- */
@@ -355,9 +362,19 @@ int compute_second_derivatives(double R, int ThisGrid)
   /* computes second derivatives of the potential */
 
   double timetmp = 0;
-  
+
   /* smoothing radius in grid units */
   Rsmooth = R / MyGrids[ThisGrid].CellSize;
+
+#ifdef GPU_OMP_FULL
+  /* Activate the device k-space path for the duration of this function only.
+     This is the ONLY path where input (kdensity, device-resident since Fase 1),
+     output (second_derivatives, mapped) and the consumer (collapse-times kernel)
+     are all on the device.  Reset to 0 at EVERY exit so that all other callers
+     of write_in_cvector / compute_derivative / write_from_rvector (first
+     derivatives, 2LPT/3LPT sources, SNAPSHOT) take the unchanged host path. */
+  kspace_device_path = 1;
+#endif
 
   for ( int ia = 1; ia <= 3; ia++ )
     for ( int ib = ia; ib <= 3; ib++ )
@@ -373,7 +390,12 @@ int compute_second_derivatives(double R, int ThisGrid)
 	timetmp += MPI_Wtime() - tmp;
 
 	if (compute_derivative(ThisGrid,ia,ib))
-	  return 1;
+	  {
+#ifdef GPU_OMP_FULL
+	    kspace_device_path = 0;
+#endif
+	    return 1;
+	  }
 
 	tmp = MPI_Wtime();
 	/* write_from_rvector(ThisGrid, second_derivatives[ThisGrid][ider-1]); */
@@ -382,6 +404,9 @@ int compute_second_derivatives(double R, int ThisGrid)
       }
 
   cputime.mem_transf += timetmp;
+#ifdef GPU_OMP_FULL
+  kspace_device_path = 0;
+#endif
   return 0;
 }
 

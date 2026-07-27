@@ -48,7 +48,13 @@ point *starts;
 // -------------------------
 
 
+#ifdef GPU_OMP_FULL
+#pragma omp declare target
+#endif
 double greens_function                  (double *, double, int, int);
+#ifdef GPU_OMP_FULL
+#pragma omp end declare target
+#endif
 int    cubes_order                      (const void *, const void *);
 
 // -------------------------
@@ -262,9 +268,38 @@ double reverse_transform(int ThisGrid)
  #ifdef GPU_OMP_FULL
  #pragma omp target update from(rvector_fft[ThisGrid][0:GRID.total_local_size]) device(devID)
  #endif //GPU_OMP_FULL
-  
+
   return MPI_Wtime() - time;
 }
+
+
+#ifdef GPU_OMP_FULL
+/* reverse_transform variant WITHOUT the host<->device staging (B3/B4).
+   Used only from the second-derivatives device path (kspace_device_path==1):
+   cvector_fft is already device-fresh (written in place by the k-space kernel),
+   so the B3 'update to' would clobber it with a stale host copy; and rvector_fft
+   must STAY on the device so the following write_from_rvector kernel can read it.
+   use_device_addr here wraps the heffte (host) call exactly as in reverse_transform. */
+double reverse_transform_device_only(int ThisGrid)
+{
+  double time;
+
+  struct my_double_complex * cvector_fft1 = cvector_fft[ThisGrid];
+  double * rvector_fft1 = rvector_fft[ThisGrid];
+
+  time=MPI_Wtime();
+
+  double time_comp = MPI_Wtime();
+
+#pragma omp target data use_device_addr(cvector_fft1, rvector_fft1) device(devID)
+  /* Heffte_SCALE_FULL accounts for the inverse transform normalization */
+  heffte_backward_z2d(GRID.plan, cvector_fft1, rvector_fft1, Heffte_SCALE_FULL);
+
+  cputime.fft_compute += MPI_Wtime() - time_comp;
+
+  return MPI_Wtime() - time;
+}
+#endif //GPU_OMP_FULL
 
 
 int finalize_fft()
@@ -348,6 +383,76 @@ int compute_derivative(int ThisGrid, int first_derivative, int second_derivative
   double growth_rate=1.0;
 
   // loop over k-space indices
+
+#ifdef GPU_OMP_FULL
+  if (kspace_device_path)
+    {
+      /* Device path: k-space multiply on GPU for the SECOND derivatives only.
+         kspace_device_path==1 implies ScaleDep.order==0 => growth_rate==1.0 and no
+         GrowingMode call.  cvector_fft[ThisGrid] is device-resident: hoist to a
+         local pointer and reference it directly inside the target region (same
+         attachment as the validated collapse kernel; NO use_device_addr).  The flat
+         index e equals index/2 of the host triple loop.  Scalars captured by value;
+         indices are long to avoid the host loop's pre-existing int overflow. */
+      struct my_double_complex * cv = cvector_fft[ThisGrid];
+      const double Rsmooth_loc = Rsmooth;
+      const long lx = (long)local[_x_], ly = (long)local[_y_], lz = (long)local[_z_];
+      const long total_k = lx * ly * lz;
+      const int sx = start[_x_], sy = start[_y_], sz = start[_z_];
+      const int Nx = N[_x_], Ny = N[_y_], Nz = N[_z_];
+      const int Nhx = Nhalf[_x_], Nhy = Nhalf[_y_], Nhz = Nhalf[_z_];
+      const double knx = knorm[_x_], kny = knorm[_y_], knz = knorm[_z_];
+      const int fd = first_derivative, sd = second_derivative, sw = swap;
+
+      #pragma omp target teams distribute parallel for device(devID)		\
+	firstprivate(Rsmooth_loc, lx, ly, lz, total_k, sx, sy, sz,		\
+		     Nx, Ny, Nz, Nhx, Nhy, Nhz, knx, kny, knz, fd, sd, sw)
+      for (long e = 0; e < total_k; e++)
+	{
+	  /* de-linearise e = (idx*ly + idy)*lz + idz  (== index/2 of the host loop) */
+	  const long idz = e % lz;
+	  const long idy = (e / lz) % ly;
+	  const long idx = e / (ly * lz);
+
+	  int iix = (int)idx + sx;  if (iix > Nhx) iix -= Nx;
+	  int iiy = (int)idy + sy;  if (iiy > Nhy) iiy -= Ny;
+	  int iiz = (int)idz + sz;  if (iiz > Nhz) iiz -= Nz;
+
+	  const double k_x = knx * (double)iix;
+	  const double k_y = kny * (double)iiy;
+	  const double k_z = knz * (double)iiz;
+
+	  /* left-to-right accumulation: identical FP grouping to the host loop */
+	  const double k2_0 = k_x * k_x;
+	  const double k2_1 = k2_0 + k_y * k_y;
+	  const double k_squared = k2_1 + k_z * k_z;
+
+	  if (k_squared != 0.)
+	    {
+	      const double smoothing = exp(-0.5 * k_squared * Rsmooth_loc * Rsmooth_loc);
+	      double diff_comp[4];
+	      diff_comp[0] = 1.0;
+	      diff_comp[1] = k_x;
+	      diff_comp[2] = k_y;
+	      diff_comp[3] = k_z;
+	      const double green = greens_function(diff_comp, k_squared, fd, sd);
+	      const double factor = green * smoothing;   /* growth_rate == 1.0 */
+	      cv[e].real *= factor;
+	      cv[e].imag *= factor;
+	    }
+
+	  /* swap re/imag OUTSIDE the k_squared!=0 test, identical to the host loop */
+	  if (sw)
+	    {
+	      double t   = cv[e].imag;
+	      cv[e].imag = cv[e].real;
+	      cv[e].real = -t;
+	    }
+	}
+    }
+  else
+#endif // GPU_OMP_FULL
+  {
 
   int idx;
   for (idx = 0; idx < local[_x_]; idx++)
@@ -445,6 +550,7 @@ int compute_derivative(int ThisGrid, int first_derivative, int second_derivative
 	    }
 	}
     }
+  } /* end host k-space path (else of kspace_device_path) */
 
   /* int idy, idz, index; */
   /* for (idx = 0; idx < local[_x_]; idx++) */
@@ -470,7 +576,16 @@ int compute_derivative(int ThisGrid, int first_derivative, int second_derivative
 
   {
     
+#ifdef GPU_OMP_FULL
+    /* second derivatives (kspace_device_path==1): device-only variant WITHOUT the
+       B3/B4 staging, so the device-fresh cvector is not clobbered and rvector stays
+       on the device for the following write_from_rvector kernel. */
+    double time = (kspace_device_path ?
+		   reverse_transform_device_only(ThisGrid) :
+		   reverse_transform(ThisGrid));
+#else
     double time = reverse_transform(ThisGrid);
+#endif
     
     
     if (!ThisTask)
@@ -494,6 +609,9 @@ int compute_derivative(int ThisGrid, int first_derivative, int second_derivative
 }
 
 
+#ifdef GPU_OMP_FULL
+#pragma omp declare target
+#endif
 double greens_function(double *diff_comp, double k_squared, int first_derivative, int second_derivative)
 {
 
@@ -507,15 +625,32 @@ double greens_function(double *diff_comp, double k_squared, int first_derivative
     return diff_comp[first_derivative]*diff_comp[second_derivative]/k_squared;
 
 }
+#ifdef GPU_OMP_FULL
+#pragma omp end declare target
+#endif
 
 
 void write_in_cvector(int ThisGrid, double * restrict vector)
 {
-  /*
-#pragma omp target use_device_addr(vector, cvector_fft[ThisGrid])
-#pragma omp target teams distribute parallel for
-  */
-  // non-vector code   
+#ifdef GPU_OMP_FULL
+  if (kspace_device_path)
+    {
+      /* Device path (second derivatives only): vector==kdensity[ThisGrid] and
+         cvector_fft[ThisGrid] are both device-resident (mapped with target enter
+         data).  Reference the hoisted host pointers directly inside the target
+         region: the runtime attaches them to the present device buffers, exactly
+         as the validated collapse-times kernel does (NO use_device_addr, which
+         would fail silently around a target teams).  total_local_size_fft ==
+         2*cvector_size (two doubles per complex element). */
+      double * cv = (double *)cvector_fft[ThisGrid];
+      const long n = (long)GRID.total_local_size_fft;
+      #pragma omp target teams distribute parallel for device(devID)
+      for (long i = 0; i < n; i++)
+	cv[i] = vector[i];
+      return;
+    }
+#endif // GPU_OMP_FULL
+  // non-vector code
   for ( long int i = 0; i < GRID.total_local_size_fft; i++ )
     {
       /*
@@ -574,6 +709,24 @@ void write_in_rvector(int ThisGrid, double * restrict vector)
 
 void write_from_rvector(int ThisGrid, double * restrict vector)
 {
+#ifdef GPU_OMP_FULL
+  if (kspace_device_path)
+    {
+      /* Device path: copy rvector_fft[ThisGrid] (device) -> second_derivatives
+         (device) without touching the host.  'vector' is second_derivatives+offset
+         (GET_P_SECOND_DERIVATIVES); a host-pointer parameter cannot be attached the
+         same way, so compute the flat offset on the host and index the mapped GLOBAL
+         second_derivatives directly (validated collapse-kernel pattern).  rvector_fft
+         is device-resident after reverse_transform_device_only. */
+      double * rv = rvector_fft[ThisGrid];
+      const long base = (long)(vector - second_derivatives);
+      const long n = (long)GRID.total_local_size;
+      #pragma omp target teams distribute parallel for device(devID)
+      for (long i = 0; i < n; i++)
+	second_derivatives[base + i] = rv[i];
+      return;
+    }
+#endif // GPU_OMP_FULL
   dvec * restrict source = (dvec*)rvector_fft[ThisGrid];
   dvec * restrict target = (dvec*)vector;
   int mysize = GRID.total_local_size / DVEC_SIZE;

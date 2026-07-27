@@ -357,14 +357,14 @@ int compute_collapse_times_gpu(int ismooth)
       }
   } // omp parallel
 
-  #elif defined(GPU_OMP_FULL) 
+  #elif defined(GPU_OMP_FULL)
 
-  size_t count_second_derivatives = 0;
-  for (int igrid=0 ; igrid<Ngrids ; igrid++)
-    count_second_derivatives += (6 * total_size);
+  /* B6 removed: second_derivatives is now written directly on the device by the
+     k-space device path (write_from_rvector kernel in compute_second_derivatives).
+     The old host->device push here would overwrite the fresh device data with a
+     stale host copy.  Host materialisation of second_derivatives happens once in
+     compute_fmax (before the device delete) and in LPT.c for the LPT sources. */
 
-  #pragma omp target update to(second_derivatives[0: count_second_derivatives]) device(devID)
-  
   #endif
 
   gputime.memory_transfer.collapse_times += (MPI_Wtime() - tmp);

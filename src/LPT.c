@@ -51,6 +51,21 @@ int compute_LPT_displacements(int compute_sources, double redshift)
       ScaleDep.order=0; /* sources are computed as for LambdaCDM */
       ScaleDep.redshift=0.0;
 
+#ifdef GPU_OMP_FULL
+      /* second_derivatives was written on the device by the k-space device path
+         (compute_second_derivatives) but the host copy is stale.  Download it
+         before the host reads GET_SECOND_DERIVATIVES below.  In the standard flow
+         the device copy has already been deleted (compute_fmax downloaded it before
+         the delete) so this is a spec-conformant no-op; in SNAPSHOT mode 3
+         (recompute_sd path, no compute_fmax cleanup) this is the actual download. */
+      {
+	size_t count_second_derivatives = 0;
+	for (int igrid=0 ; igrid<Ngrids ; igrid++)
+	  count_second_derivatives += (6 * MyGrids[igrid].total_local_size);
+        #pragma omp target update from(second_derivatives[0: count_second_derivatives]) device(devID)
+      }
+#endif
+
   /* Computes the source for 2 LPT, 3LPT_1 and 3LPT_2 term */
   /* loop on all local particles */
 #ifdef _OPENMP
