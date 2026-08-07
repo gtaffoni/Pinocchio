@@ -6,14 +6,21 @@ differing byte reports the whole file as DIFF without saying what changed.
 This tool answers the follow-up question: WHICH field of WHICH branches
 differs, and are those branches physically meaningful?
 
-That question matters because one field of the record is written from
-uninitialised memory.  histories_data.mam ("mass of the main halo it merges
-with, at merger") is assigned only inside merge_groups() (build_groups.c),
-and groups[] is carved out of the fragmentation arena without being zeroed.
-A halo that never merges therefore carries whatever the arena happened to
-hold at that address, and write_histories() dumps it verbatim.  Those bytes
-are deterministic for a given binary but carry no physics, so two builds that
-agree on every halo can still disagree on the file hash.
+That question matters because two of the fields behind the record are written
+from uninitialised memory.  group_data.mass_at_merger and .merged_with are
+assigned only inside merge_groups() (build_groups.c), and groups[] is carved
+out of the fragmentation arena without being zeroed, so a halo that never
+merges carries whatever the arena happened to hold at those addresses.
+
+The two are not equally serious.  mam ("mass of the main halo it merges with,
+at merger") is meaningless for a halo that never merged and nothing else
+reads it, so it only costs byte-exact reproducibility -- which is why this
+tool treats a mam-only difference on a never-merged branch as an artefact.
+merged_with drives the mw field, i.e. the merger-tree structure, and a stale
+value above FILAMENT would index groups[] arbitrarily; a difference there is
+NOT an artefact and is reported as structural.  Both are deterministic for a
+given binary but carry no guarantee across builds, so two runs that agree on
+every halo can still disagree on the file hash.
 
 The file is a sequence of Fortran-style records (4-byte length marker,
 payload, identical closing marker), so it can be walked without knowing the
