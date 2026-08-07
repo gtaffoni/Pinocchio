@@ -212,9 +212,13 @@ def report_file(lf, xvals):
         z = lf.z(iout)
         print(f"\n----- z = {z:.4f}  (iout={iout}) -----")
 
-        # (a) cumulative mass fraction with extension > X
-        for tag, label in (("HALO_EXTLAG", "ext_LAG"),
-                           ("HALO_EXTEUL", "ext_EUL")):
+        # (a) cumulative mass fraction with extension > X.
+        # MAX extension (worst-case member, conservative for tiling) and
+        # RMS extension (typical halo footprint).
+        for tag, label in (("HALO_EXTLAG", "ext_LAG(max)"),
+                           ("HALO_EXTEUL", "ext_EUL(max)"),
+                           ("HALO_RMSLAG", "rms_LAG    "),
+                           ("HALO_RMSEUL", "rms_EUL    ")):
             cmf = cumulative_mass_fraction(lf, tag, iout, xvals)
             cells = "  ".join(f">{x:g}:{cmf[x]:.4f}" for x in xvals)
             print(f"  (a) frac mass with {label} > X Mpc/h :  {cells}")
