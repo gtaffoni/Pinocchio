@@ -20,13 +20,26 @@ payload, identical closing marker), so it can be walked without knowing the
 tree structure in advance.  Records whose payload is a multiple of the record
 size are branch blocks; the rest are the header.
 
+The other trap is the opposite one: the three redshift fields are PRODFLOAT,
+single precision in a default build, and they inherit the floating-point noise
+of whatever computed the collapse times. A GPU build, another compiler or a
+different MPI decomposition can move the last bit without changing any
+physics, so these are compared by ULP distance rather than for equality.
+Note that the file stores z = t - 1, so a single last-bit wobble on the stored
+collapse time shows up as two ULPs on z; the count reported here is taken on
+t = z + 1, which is the quantity the code actually computed.
+
 Usage:
-    python3 diff_histories.py REF.histories.out CAND.histories.out [-v]
+    python3 diff_histories.py REF.histories.out CAND.histories.out [-v] [--ulp N]
+
+    --ulp N   tolerance on the redshift fields, in ULPs of the stored collapse
+              time (default 4). Structural fields are always compared exactly.
 
 Exit status:
-    0  files agree, or they differ ONLY in mam on never-merged branches
-       (i.e. only in the uninitialised field: no physical difference)
-    1  a physically meaningful field differs
+    0  no structural difference: the files agree, or differ only in the
+       uninitialised mam field and/or in the last bits of the redshifts
+    1  an identity, tree-structure or mass field differs, or a redshift
+       differs by more than the tolerance
     2  the files could not be parsed or have different record counts
 """
 
@@ -45,9 +58,42 @@ LAYOUTS = {
 
 FIELDS = ("name", "nick", "ll", "mw", "mass", "mam", "zme", "zpe", "zap")
 
+# Integer fields carry identity, tree structure and particle counts: any
+# difference in them is a real difference between the two runs.
+INT_FIELDS = ("name", "nick", "ll", "mw", "mass", "mam")
+
+# The three redshifts are PRODFLOAT, i.e. single precision in a default build.
+# They are derived from collapse times, so they inherit the floating-point
+# noise of whatever produced them: a GPU build, another compiler, or a
+# different MPI decomposition can move the last bit or two without any
+# physical difference. Comparing them for equality is therefore too strict --
+# they are compared by ULP distance instead.
+FLOAT_FIELDS = ("zme", "zpe", "zap")
+DEFAULT_ULP = 4
+
 # mam is only ever assigned when the halo merges; on every other branch it is
 # uninitialised arena memory.  A branch that never merged has mw == -1.
 UNINITIALISED_WHEN_NOT_MERGED = "mam"
+
+
+def ulp_distance(a, b):
+    """Distance in single-precision ULPs between two floats.
+
+    The file stores z = FTOZ(t) = t - 1 (write_halos.c), so the quantity the
+    code actually computed is z + 1. Subtracting 1 from a value in [1,2) is
+    exact, so adding it back recovers the stored collapse time bit for bit,
+    and the ULP count is reported on that -- otherwise a single last-bit
+    wobble on t reads as 2 ULPs on z and looks twice as bad as it is.
+    """
+
+    def key(x):
+        if x > 0.0:
+            x += 1.0
+        (i,) = struct.unpack("<i", struct.pack("<f", x))
+        # map to a monotone ordering so the subtraction is meaningful across 0
+        return i if i >= 0 else -(i & 0x7FFFFFFF) - 0x80000000
+
+    return abs(key(a) - key(b))
 
 
 def read_records(path):
@@ -92,8 +138,18 @@ def branches(path):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("-")]
-    verbose = "-v" in sys.argv[1:]
+    argv = sys.argv[1:]
+    verbose = "-v" in argv
+    ulp_tol = DEFAULT_ULP
+    if "--ulp" in argv:
+        i = argv.index("--ulp")
+        try:
+            ulp_tol = int(argv[i + 1])
+        except (IndexError, ValueError):
+            print("ERROR: --ulp needs an integer argument")
+            return 2
+        del argv[i : i + 2]
+    args = [a for a in argv if not a.startswith("-")]
     if len(args) != 2:
         print(__doc__)
         return 2
@@ -116,20 +172,36 @@ def main():
         return 2
 
     per_field = {f: 0 for f in FIELDS}
-    mam_not_merged = 0
-    examples = []
+    max_ulp = {f: 0 for f in FLOAT_FIELDS}
+    n_mam_artefact = 0   # mam only, on a branch that never merged
+    n_fp_noise = 0       # float fields only, all within tolerance
+    structural = []      # branches with a difference that is neither of those
+
     for i, (a, b) in enumerate(zip(ref, cand)):
         diff = [f for f in FIELDS if a[f] != b[f]]
         if not diff:
             continue
         for f in diff:
             per_field[f] += 1
-        if diff == [UNINITIALISED_WHEN_NOT_MERGED] and a["mw"] == -1 and b["mw"] == -1:
-            mam_not_merged += 1
-        elif len(examples) < 10:
-            examples.append((i, diff, a, b))
 
-    total_diff = sum(1 for a, b in zip(ref, cand) if a != b)
+        ints = [f for f in diff if f in INT_FIELDS]
+        floats = [f for f in diff if f in FLOAT_FIELDS]
+        for f in floats:
+            max_ulp[f] = max(max_ulp[f], ulp_distance(a[f], b[f]))
+
+        is_mam_artefact = ints == ["mam"] and a["mw"] == -1 and b["mw"] == -1
+        if is_mam_artefact:
+            n_mam_artefact += 1
+            ints = []
+        beyond = [f for f in floats if ulp_distance(a[f], b[f]) > ulp_tol]
+
+        if not ints and not beyond:
+            if floats:
+                n_fp_noise += 1
+            continue
+        structural.append((i, ints, beyond, a, b))
+
+    total_diff = n_mam_artefact + n_fp_noise + len(structural)
     print(f"\nbranches differing : {total_diff} / {len(ref)}")
     if not total_diff:
         print("\nVERDICT: files agree field by field.")
@@ -137,37 +209,47 @@ def main():
 
     print("\nper-field breakdown:")
     for f in FIELDS:
-        if per_field[f]:
-            tag = "  <-- uninitialised unless the halo merged" if f == "mam" else ""
-            print(f"  {f:6s} {per_field[f]:8d}{tag}")
+        if not per_field[f]:
+            continue
+        if f == "mam":
+            tag = "  <-- uninitialised unless the halo merged"
+        elif f in FLOAT_FIELDS:
+            tag = f"  <-- single precision, max {max_ulp[f]} ULP"
+        else:
+            tag = ""
+        print(f"  {f:6s} {per_field[f]:8d}{tag}")
 
-    print(
-        f"\nof which: {mam_not_merged} differ ONLY in mam on never-merged "
-        f"branches (mw == -1)"
-    )
+    print("\nclassification:")
+    print(f"  {n_mam_artefact:8d}  only mam, on never-merged branches (uninitialised)")
+    print(f"  {n_fp_noise:8d}  only redshifts, within {ulp_tol} ULP (FP noise)")
+    print(f"  {len(structural):8d}  structural or beyond tolerance")
 
-    physical = total_diff - mam_not_merged
-    if examples:
-        print("\nfirst physically meaningful differences:")
-        for i, diff, a, b in examples:
-            print(f"  branch {i}: fields {diff}")
-            for f in diff:
-                print(f"      {f:6s} ref={a[f]!r:>16}  cand={b[f]!r:>16}")
+    if structural:
+        print("\nfirst genuinely differing branches:")
+        for i, ints, beyond, a, b in structural[:10]:
+            print(f"  branch {i}: {ints + beyond}")
+            for f in ints + beyond:
+                extra = ""
+                if f in FLOAT_FIELDS:
+                    extra = f"   ({ulp_distance(a[f], b[f])} ULP)"
+                print(f"      {f:6s} ref={a[f]!r:>20}  cand={b[f]!r:>20}{extra}")
             if verbose:
                 print(f"      ref  = {a}")
                 print(f"      cand = {b}")
-
-    if physical == 0:
         print(
-            "\nVERDICT: the ONLY difference is mam on branches that never merged.\n"
-            "That field is uninitialised arena memory, not physics: the two runs\n"
-            "describe identical merger trees.  A byte-exact comparison of\n"
-            "histories cannot distinguish this case; use --level physical."
+            f"\nVERDICT: {len(structural)} branches differ in a way that is not "
+            f"explained\nby the uninitialised mam field or by last-bit float "
+            f"noise. Investigate."
         )
-        return 0
+        return 1
 
-    print(f"\nVERDICT: {physical} branches differ in a meaningful field. Investigate.")
-    return 1
+    print(
+        "\nVERDICT: no structural difference. The two runs describe identical\n"
+        "merger trees; what differs is uninitialised memory and/or the last\n"
+        "bits of single-precision redshifts. A byte-exact comparison of\n"
+        "histories cannot see this distinction; use --level physical."
+    )
+    return 0
 
 
 if __name__ == "__main__":
