@@ -829,6 +829,12 @@ int build_groups(int Npeaks, double zstop, int first_call)
       groups[ngroups].t_peak = frag[iz].Fmax;
       groups[ngroups].t_appear = -1;
       groups[ngroups].t_merge = -1;
+      /* merged_with and mass_at_merger are assigned only when the group
+         actually merges (merge_groups); groups[] is carved out of the
+         fragmentation arena and is not zeroed, so without these two lines a
+         group that never merges carries stale memory into write_histories(). */
+      groups[ngroups].merged_with = -1;
+      groups[ngroups].mass_at_merger = 0;
       groups[ngroups].Pos[0] = ibox + SHIFT;
       groups[ngroups].Pos[1] = jbox + SHIFT;
       groups[ngroups].Pos[2] = kbox + SHIFT;
@@ -2665,6 +2671,9 @@ int quick_build_groups(int Npeaks)
       groups[ngroups].t_peak = frag[iz].Fmax;
       groups[ngroups].t_appear = -1;
       groups[ngroups].t_merge = -1;
+      /* see the companion group-creation site above */
+      groups[ngroups].merged_with = -1;
+      groups[ngroups].mass_at_merger = 0;
       groups[ngroups].Pos[0] = ibox + SHIFT;
       groups[ngroups].Pos[1] = jbox + SHIFT;
       groups[ngroups].Pos[2] = kbox + SHIFT;
