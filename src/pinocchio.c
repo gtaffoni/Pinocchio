@@ -338,7 +338,23 @@ void write_cputimes()
   printf("  Sorting           : %14.6f (%5.2f%%)\n", cputime.sort, 100.*cputime.sort /cputime.total);
 #ifdef PLC
   printf("  Groups total      : %14.6f (%5.2f%%)\n", cputime.group,100.*cputime.group/cputime.total);
-  printf("  Groups PLC        : %14.6f (%5.2f%%)\n", cputime.plc,100.*cputime.plc/cputime.total);
+  /* cputime.plc is the time actually spent in the PLC regions; cputime.plc_span
+     is the wall-clock span of the PLC-active part of the loop, which also
+     contains the accretion/merging work done in that Fmax range.  Keeping them
+     apart matters: the span is NOT a PLC cost and must not drive optimisation. */
+  printf("    PLC cost        : %14.6f (%5.2f%%)\n", cputime.plc,100.*cputime.plc/cputime.total);
+  /* Disjoint breakdown of the PLC cost.  Percentages here are OF THE PLC COST,
+     not of the total, because the question these answer is "what inside the
+     PLC costs": MPI rendez-vous (imbalance), catalog writes (I/O), the
+     per-particle crossing test (geometry) or the final scan over all groups. */
+  if (cputime.plc > 0.)
+  {
+    printf("      sync (MPI)    : %14.6f (%5.2f%% of PLC)\n", cputime.plc_sync, 100.*cputime.plc_sync /cputime.plc);
+    printf("      write (I/O)   : %14.6f (%5.2f%% of PLC)\n", cputime.plc_io,   100.*cputime.plc_io   /cputime.plc);
+    printf("      crossing test : %14.6f (%5.2f%% of PLC)\n", cputime.plc_check,100.*cputime.plc_check/cputime.plc);
+    printf("      final scan    : %14.6f (%5.2f%% of PLC)\n", cputime.plc_final,100.*cputime.plc_final/cputime.plc);
+  }
+  printf("    PLC-active span : %14.6f (%5.2f%%)\n", cputime.plc_span,100.*cputime.plc_span/cputime.total);
 #else
   printf("  Groups            : %14.6f (%5.2f%%)\n", cputime.group,100.*cputime.group/cputime.total);
 #endif

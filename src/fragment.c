@@ -177,7 +177,8 @@ int fragment()
   cputime.frag = MPI_Wtime();
   cputime.group = cputime.sort = cputime.distr = 0.0;
 #ifdef PLC
-  cputime.plc = 0.0;
+  cputime.plc = cputime.plc_span = 0.0;
+  cputime.plc_sync = cputime.plc_io = cputime.plc_check = cputime.plc_final = 0.0;
 #endif
 
   /* In the updated code, fragmentation is performed twice;

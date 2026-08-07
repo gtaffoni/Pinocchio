@@ -367,6 +367,26 @@ int build_groups(int Npeaks, double zstop, int first_call)
   int irep, save, mysave, storex, storey, storez;
   static double NextF_PLC, DeltaF_PLC;
   double aa, bb, Fplc;
+  /* PLC timing.  plc_t0 is the per-region start stamp: cputime.plc accumulates
+     the time ACTUALLY spent inside the three PLC regions (periodic sync/write,
+     per-particle light-cone check, final check).  plc_span_start stamps the
+     first PLC-active step so that cputime.plc_span can report the wall-clock
+     SPAN of the PLC-active part of the loop -- a different quantity, which is
+     what the old (mislabelled, and aliased with the I/O timer) accumulation
+     was really measuring.
+
+     cputime.plc is further broken down into four disjoint sub-timers, because
+     "the PLC costs X%" is not actionable on its own -- what matters is WHICH
+     part costs it:
+       plc_sync  : MPI_Reduce/MPI_Bcast rendez-vous of region 1 (load imbalance)
+       plc_io    : the three write_PLC() calls (catalog gather + disc writes)
+       plc_check : region 2, the per-particle light-cone crossing test (geometry,
+                   the only part that is a candidate for parallelisation)
+       plc_final : region 3 minus its writes, i.e. the final scan over ALL groups
+     Their sum is cputime.plc up to the negligible residue of the printf's and
+     of the PBC save/restore. */
+  double plc_t0, plc_tsub, plc_io_in_region;
+  static double plc_span_start = 0.0;
 #endif
 
   if (first_call)
@@ -473,6 +493,9 @@ int build_groups(int Npeaks, double zstop, int first_call)
      */
     if (plc_started && frag[iz].Fmax < NextF_PLC && frag[iz].Fmax >= plc.Fstop)
     {
+      /* PLC region 1: periodic sync + catalog write. */
+      plc_t0 = MPI_Wtime();
+
       if (!ThisTask)
         printf("[%s] Syncing tasks for PLC...  Nmax=%d, Nstored=%d, Nstored_last=%d, Fmax=%f\n", fdate(), plc.Nmax, plc.Nstored, plc.Nstored_last, frag[iz].Fmax);
 
@@ -482,8 +505,13 @@ int build_groups(int Npeaks, double zstop, int first_call)
          halos that have been updated after last check */
       mysave = (plc.Nmax - plc.Nstored < SAFEPLC * (plc.Nstored - plc.Nstored_last));
 
+      /* This is a rendez-vous of all tasks: the time spent here is dominated by
+         the slowest task, i.e. it measures the load imbalance of the loop, not
+         the cost of the reduction itself. */
+      plc_tsub = MPI_Wtime();
       MPI_Reduce(&mysave, &save, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
       MPI_Bcast(&save, 1, MPI_INT, 0, MPI_COMM_WORLD);
+      cputime.plc_sync += MPI_Wtime() - plc_tsub;
 
       if (!ThisTask)
         printf("[%s] %d tasks require to store PLC halos at F=%6.3F...\n", fdate(), save, frag[iz].Fmax);
@@ -491,14 +519,18 @@ int build_groups(int Npeaks, double zstop, int first_call)
       if (save)
       {
         /* Save PLC halos if at least one task asks to */
+        plc_tsub = MPI_Wtime();
         if (write_PLC(0))
           return 1;
+        cputime.plc_io += MPI_Wtime() - plc_tsub;
         plc.Nstored = 0;
       }
 
       /* next update will be at this time */
       NextF_PLC *= DeltaF_PLC;
       plc.Nstored_last = plc.Nstored;
+
+      cputime.plc += MPI_Wtime() - plc_t0;
     }
 #endif
 
@@ -660,6 +692,8 @@ int build_groups(int Npeaks, double zstop, int first_call)
       /* is it time to reconstruct the PLC? */
       if (frag[iz].Fmax < plc.Fstart && frag[iz].Fmax >= plc.Fstop)
       {
+        /* PLC region 2: per-particle light-cone crossing check. */
+        plc_t0 = MPI_Wtime();
 
         /* check if this is the first call */
         if (!plc_started)
@@ -667,7 +701,7 @@ int build_groups(int Npeaks, double zstop, int first_call)
           plc_started = 1;
           if (!ThisTask)
             printf("[%s] Starting PLC reconstruction, Task 0 will store at most %d halos\n", fdate(), plc.Nmax);
-          cputmp = MPI_Wtime();
+          plc_span_start = MPI_Wtime();
         }
 
         /* PBCs are switched off for this check */
@@ -738,12 +772,22 @@ int build_groups(int Npeaks, double zstop, int first_call)
         subbox.pbc[_x_] = storex;
         subbox.pbc[_y_] = storey;
         subbox.pbc[_z_] = storez;
+
+        plc_tsub = MPI_Wtime() - plc_t0;
+        cputime.plc += plc_tsub;
+        cputime.plc_check += plc_tsub;
       }
       else if (plc.Fstart > 0. && frag[iz].Fmax < plc.Fstart)
       {
+        plc_t0 = MPI_Wtime();
+
         /* if nothing must be done, only update the Flast field */
         for (ig1 = 0; ig1 < neigrp; ig1++)
           groups[neigh[ig1]].Flast = frag[iz].Fmax;
+
+        plc_tsub = MPI_Wtime() - plc_t0;
+        cputime.plc += plc_tsub;
+        cputime.plc_check += plc_tsub;
       }
 
 #endif
@@ -1137,10 +1181,17 @@ int build_groups(int Npeaks, double zstop, int first_call)
     if (plc.Fstart > 0 && !last_check_done &&
         (this_z == nstep - 1 || frag[iz].Fmax < plc.Fstop))
     {
+      /* PLC region 3: final check on all groups + final catalog write.
+         plc_io_in_region collects the two write_PLC() calls of this region so
+         that the final group scan can be reported net of its I/O. */
+      plc_t0 = MPI_Wtime();
+      plc_io_in_region = 0.0;
 
       /* first write to disc what you have */
+      plc_tsub = MPI_Wtime();
       if (write_PLC(0))
         return 1;
+      plc_io_in_region += MPI_Wtime() - plc_tsub;
       plc.Nstored = 0;
 
       /* PBCs are switched off for this check */
@@ -1210,10 +1261,24 @@ through the PLC since last time */
       if (!ThisTask)
         printf("[%s] PLC: Last check on groups done, Task 0 stored %d halos (max:%d)\n",
                fdate(), plc.Nstored, plc.Nmax);
-      cputime.plc += MPI_Wtime() - cputmp;
 
+      plc_tsub = MPI_Wtime();
       if (write_PLC(1))
         return 1;
+      plc_io_in_region += MPI_Wtime() - plc_tsub;
+
+      plc_tsub = MPI_Wtime() - plc_t0;
+      cputime.plc += plc_tsub;
+      cputime.plc_io += plc_io_in_region;
+      cputime.plc_final += plc_tsub - plc_io_in_region;
+
+      /* Wall-clock span of the PLC-active part of the loop.  This is NOT the
+         PLC cost (that is cputime.plc): it also contains all the accretion and
+         merging work done while the light cone was being reconstructed.  It is
+         reported separately because it tells how much of the loop runs in the
+         low-z regime where the PLC is switched on. */
+      if (plc_span_start > 0.0)
+        cputime.plc_span = MPI_Wtime() - plc_span_start;
     }
 #endif
 

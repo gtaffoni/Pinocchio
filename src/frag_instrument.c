@@ -799,6 +799,28 @@ void fragi_report(void)
     fprintf(fp, "C frac_unbucketed_of_total    %.6f\n",
             (t_tot - t_meas) / t_tot);
   }
+
+#ifdef PLC
+  /* The PLC reconstruction is neither read-only nor mutant work on the halo
+     state: it is a separate consumer of the loop time, and it lands entirely
+     in the unbucketed residual above.  Report it here so the residual can be
+     read, and so the PLC weight in the loop is visible without having to
+     cross-reference the run summary.  cputime.plc is the time actually spent
+     in the three PLC regions; cputime.plc_span is the wall-clock span of the
+     PLC-active part of the loop and is NOT a cost -- do not optimise on it. */
+  fprintf(fp, "C time_plc_cost           %.6f\n", cputime.plc);
+  fprintf(fp, "C time_plc_active_span    %.6f\n", cputime.plc_span);
+  if (t_tot > 0.0)
+    fprintf(fp, "C frac_plc_of_total           %.6f\n", cputime.plc / t_tot);
+  /* Disjoint breakdown of the PLC cost: which of the four is dominant decides
+     whether the PLC is worth attacking at all, and with what (MPI imbalance ->
+     scheduling; I/O -> buffering/NumFiles; crossing test / final scan -> the
+     only genuinely parallelisable geometry). */
+  fprintf(fp, "C time_plc_sync           %.6f\n", cputime.plc_sync);
+  fprintf(fp, "C time_plc_io             %.6f\n", cputime.plc_io);
+  fprintf(fp, "C time_plc_check          %.6f\n", cputime.plc_check);
+  fprintf(fp, "C time_plc_final          %.6f\n", cputime.plc_final);
+#endif
   /* Amdahl ceiling: best achievable speedup if the read-only bucket were
      perfectly parallelised and the mutant bucket stayed serial. Computed on
      the bucketed time (the part we actually attributed). */

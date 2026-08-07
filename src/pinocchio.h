@@ -553,7 +553,13 @@ typedef struct
       deriv, mem_transf, partial, set_subboxes, set_plc, memory_allocation, fft_initialization, fft_compute
 #ifdef PLC
       ,
-      plc
+      plc,       /* time actually spent inside the three PLC regions          */
+      plc_span,  /* wall-clock span of the PLC-active part of the groups loop */
+      /* disjoint breakdown of plc (see build_groups.c) */
+      plc_sync,  /* MPI rendez-vous of the periodic PLC check (load imbalance)*/
+      plc_io,    /* the three write_PLC() calls: catalog gather + disc writes */
+      plc_check, /* per-particle light-cone crossing test (geometry)          */
+      plc_final  /* final scan over all groups, net of its writes             */
 #endif
       ;
 } cputime_data;
