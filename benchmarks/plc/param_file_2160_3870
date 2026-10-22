@@ -1,0 +1,61 @@
+# PINOCCHIO - parameter file per il benchmark PLC a scala di produzione
+#
+# Ricostruito dal log Leonardo del 15 maggio 2026:
+#   Test_SBI_NewCLusterMock / GPU_grid_2160_box_3870_MPI_784_OMP_2_test_0
+# Quel run e' andato a termine in 307 s su 784 task con 2 thread OMP.
+# (Il run gemello a 6144^3 su 2880 task e' invece morto per OOM.)
+#
+# Uso: stesso file per entrambe le corse, cambia SOLO il flag -DPLC nel Makefile.
+# Lanciare le due corse in DIRECTORY SEPARATE per non sovrascrivere gli output.
+
+RunFlag                plcbench
+OutputList             outputs
+
+# ---------- geometria e seme ----------
+BoxSize                3870          % Mpc/h  (= 6450 Mpc veri con h=0.6)
+BoxInH100                            % flag: BoxSize e' in Mpc/h
+GridSize               2160
+RandomSeed             115
+
+# ---------- cosmologia ----------
+Omega0                 0.100000
+OmegaLambda            0.900000
+OmegaBaryon            0.049000
+Hubble100              0.600000
+Sigma8                 0.0           % 0 = usa la normalizzazione del P(k) fornito
+PrimordialIndex        0.960000
+DEw0                   -1.0
+DEwa                   0.0
+TabulatedEoSfile       no
+
+# ---------- spettro di potenza ----------
+# ATTENZIONE: verificare che il path esista ancora sulla work area
+FileWithInputSpectrum  /leonardo_work/CNHPC_1498509/PINOCCHIO_final_GPU/pk_camb_z0_lowbound.dat
+InputSpectrum_UnitLength_in_cm 0     % 0 = il file e' in h/Mpc
+WDM_PartMass_in_kev    0.0
+
+# ---------- frammentazione e memoria ----------
+BoundaryLayerFactor    2.5
+MaxMem                 31000         % Mbyte per task
+MaxMemPerParticle      350           % il run di riferimento avvisava: bastavano ~246
+PredPeakFactor         1.0
+
+# ---------- output ----------
+OutputInH100                         % flag
+NumFiles               1
+MinHaloMass            10            % particelle
+AnalyticMassFunction   9             % Watson et al. (2013)
+
+# ---------- past light cone ----------
+# Ignorati se il codice e' compilato senza -DPLC.
+# Nessun PLCProvideConeData: vertice e asse li decide il codice, come nel run di
+# riferimento (18 repliche del box; erano 181 a box128, ed e' il motivo per cui
+# li' il PLC pesava il 58% e qui non puo' superare il 23%).
+StartingzForPLC        2.0
+LastzForPLC            0.0
+PLCAperture            70
+
+# ---------- note ----------
+# GPUDirect deliberatamente ASSENTE: resta il bug MPI, e comunque non tocca la
+# frammentazione, che e' il soggetto di questa misura.
+# CatalogInAscii assente = output binari (necessario per validate_run.py).

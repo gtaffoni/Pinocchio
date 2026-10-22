@@ -1,0 +1,24 @@
+# Redshift di output - identici al run di riferimento del 15 maggio 2026.
+# Sono 20, ed e' esattamente il numero che determina il costo dominante:
+# ogni output innesca un ciclo redistribute+sort da ~5.7 s, 20 volte = 113 s
+# su 307 totali. Cambiando questa lista cambia il collo di bottiglia del run.
+2.0
+1.8
+1.7
+1.6
+1.5
+1.4
+1.3
+1.2
+1.1
+1.0
+0.9
+0.8
+0.7
+0.6
+0.5
+0.4
+0.3
+0.2
+0.1
+0.0
