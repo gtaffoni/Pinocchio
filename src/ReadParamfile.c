@@ -248,6 +248,14 @@ int read_parameter_file()
     addr[nt] = &params.ExitIfExtraParticles;
     id[nt++] = INT_SKIP_DEF;
 
+    /* FRAG_OMP: how many fragmentation sub-boxes each MPI rank owns, i.e. how
+       many OpenMP threads share the causal loop.  1 reproduces the pure-MPI
+       decomposition exactly.  Ignored unless compiled with -DFRAG_OMP. */
+    params.FragThreads = 1;
+    strcpy(tag[nt], "FragThreads");
+    addr[nt] = &params.FragThreads;
+    id[nt++] = INT_SKIP_DEF;
+
     strcpy(tag[nt], "UseTransposedFFT");
     addr[nt] = &(params.use_transposed_fft);
     id[nt++] = LOGICAL;

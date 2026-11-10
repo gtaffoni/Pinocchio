@@ -44,6 +44,101 @@ int shift_all_displacements(void);
 int recompute_group_velocities(void);
 #endif
 
+/* The FRAG_NSUB / FRAG_ISUB / FRAG_BIND / FRAG_SAVE macros moved to
+   pinocchio.h in step 2: build_groups_finalize() needs them too. */
+
+/* Rank-local sums over the sub-boxes, reduced once per phase.  The pure-MPI
+   code reduces one value per rank; here each rank contributes the sum (or
+   min/max) over its own sub-boxes, so the reduced result is the same as the
+   one R*T ranks would produce. */
+typedef struct
+{
+  unsigned long long Nstored;      /* sum over sub-boxes             */
+  unsigned int Nstored_min;        /* min/max over sub-boxes, for the */
+  unsigned int Nstored_max;        /*   overhead report               */
+  unsigned int Nneeded_max;        /* max over sub-boxes             */
+  unsigned long long Npeaks;       /* sum over sub-boxes             */
+  unsigned long long NgoodPeaks;   /* sum over sub-boxes             */
+  double t_distr;                  /* sum over sub-boxes             */
+  int fail_peaks;                  /* a sub-box exceeded PredNpeaks  */
+} frag_pass_totals;
+
+/* Per-sub-box state dump, keyed on the GLOBAL sub-box index so that a run
+   with (R, T) can be compared line by line against one with (R*T, 1): at
+   T==1 the global index is just ThisTask.  Enabled by FRAG_OMP_DUMP_SUBBOX,
+   which is also honoured by the non-FRAG_OMP build so that the reference
+   side of the comparison can be produced from it. */
+static int frag_dump_subbox = -1;
+
+/* FRAG_OMP_DISTRIBUTE_ONLY stops the run right after the redistribution and
+   sorting phase, before the causal loop, and is what makes step 1 testable on
+   its own: the sub-box loop below is in place but the segment loop still walks
+   a single sub-box, so a T>1 run must NOT be allowed to reach it and write a
+   partial catalog.  It returns a failure status for exactly that reason --
+   never exit 0 on an incomplete result.  Honoured by both builds so that the
+   (R, T) side and the (R*T, 1) reference side stop at the same point. */
+static int frag_distribute_only = -1;
+/* FRAG_OMP_WALK_ONLY: run the causal loop over the T sub-boxes and the output
+   state machine, but do NOT write the catalogs.  At T>1 the output functions
+   still serve a single bound arena -- aggregating them over the sub-boxes is
+   step 3 -- so writing would produce files that look complete and are not.
+   This hatch is what makes the state machine testable before step 3. */
+static int frag_walk_only = -1;
+
+/* FNV-1a over the bytes handed to it; only equality of the result matters */
+static unsigned long long frag_hash(unsigned long long h, const void *p, size_t n)
+{
+  const unsigned char *b = (const unsigned char *)p;
+  for (size_t i = 0; i < n; i++)
+  {
+    h ^= (unsigned long long)b[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static void frag_dump_state(int turn, const char *where)
+{
+  if (frag_dump_subbox < 0)
+    frag_dump_subbox = (getenv("FRAG_OMP_DUMP_SUBBOX") != NULL);
+  if (!frag_dump_subbox)
+    return;
+
+  /* Checksums over the CANONICAL views, which is the whole point: the arrival
+     order of the payloads into frag[] differs between (R, T) and (R*T, 1),
+     because the sender-side decompositions differ, so a hash in arrival order
+     would differ for a legitimate reason and prove nothing.  After
+     sort_and_organize the arrays themselves are canonical -- reorder() permutes
+     frag[] and frag_pos[] in place into Fmax-descending order (ties by
+     frag_pos ascending), and sorted_pos[] is the position-ascending list -- so
+     the canonical view IS the array order.  Note that indices[] must NOT be
+     used here: by the end of sort_and_organize it holds the position-ascending
+     permutation, not the Fmax one. */
+  unsigned long long h_fmax = 1469598103934665603ULL;
+  for (unsigned int i = 0; i < subbox.Nstored; i++)
+  {
+    h_fmax = frag_hash(h_fmax, &frag[i].Fmax, sizeof(frag[i].Fmax));
+    h_fmax = frag_hash(h_fmax, &frag_pos[i], sizeof(frag_pos[i]));
+  }
+  unsigned long long h_pos = 1469598103934665603ULL;
+#ifndef CLASSIC_FRAGMENTATION
+  for (unsigned int i = 0; i < subbox.Nstored; i++)
+    h_pos = frag_hash(h_pos, &sorted_pos[i], sizeof(sorted_pos[i]));
+#endif
+
+  printf("[FRAG_OMP dump] sub=%04d turn=%d %-12s "
+         "stabl=(%d,%d,%d) Lgwbl=(%d,%d,%d) "
+         "Npart=%u Nstored=%u Nneeded=%u Npeaks=%d NgoodPeaks=%d ngroups=%d "
+         "h_fmax=%016llx h_pos=%016llx\n",
+         ThisTask * FRAG_NSUB + FRAG_ISUB, turn, where,
+         subbox.stabl[_x_], subbox.stabl[_y_], subbox.stabl[_z_],
+         subbox.Lgwbl[_x_], subbox.Lgwbl[_y_], subbox.Lgwbl[_z_],
+         subbox.Npart, subbox.Nstored, subbox.Nneeded,
+         subbox.Npeaks, subbox.NgoodPeaks, ngroups,
+         h_fmax, h_pos);
+  fflush(stdout);
+}
+
 void set_fragment_parameters(int order)
 {
 
@@ -160,18 +255,145 @@ int fragment_driver()
   return 0;
 }
 
+/* ---------------------------------------------------------------------------
+   The collective write of the outputs that have fallen due.
+
+   build_groups() does not write any more: it advances its own sub-box's iout
+   and hands control back (the long comment there explains why it cannot
+   write).  This function writes the outputs that EVERY sub-box of this rank
+   and EVERY rank agrees are due, which is the minimum of their iout.
+
+   Why the minimum over the sub-boxes: the catalog of output i must contain
+   the halos of all of them, so it cannot be written until the last one has
+   walked past that redshift.  A sub-box that is DONE has iout == outputs.n
+   and so never holds the others back, which is the right semantics: its halos
+   are final and keep contributing to every later output.
+
+   Why the minimum over the RANKS too, which the original did not do:
+   write_catalog(), compute_mf() and write_histories() are collective, so
+   every rank must call them the same number of times.  Each rank advances
+   iout from its own particles' collapse times, and the while cycle that used
+   to live in build_groups could advance it by two on one rank and by one on
+   another whenever no particle of the first rank collapses between two
+   requested redshifts -- exactly the case its own comment described.  Those
+   ranks would then issue a different number of collective writes and the run
+   would hang.  The minimum removes that: a rank that ran ahead writes the
+   extra output at the next segment, when the others have caught up.  In every
+   run that works today no such gap occurs, the minimum equals what each rank
+   had on its own, and nothing changes.
+   --------------------------------------------------------------------------- */
+static int frag_write_due_outputs(int *iout_written)
+{
+  int due_local = outputs.n, due;
+  double cputmp;
+
+  for (int isub = 0; isub < FRAG_NSUB; isub++)
+  {
+    int sub_iout = bg_state_of(isub)->iout;
+    if (sub_iout < due_local)
+      due_local = sub_iout;
+  }
+
+  MPI_Allreduce(&due_local, &due, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (due > outputs.n)
+    due = outputs.n;
+
+  if (due < due_local && !ThisTask)
+    printf("[%s] NOTE: output %d fell between two consecutive collapse times on "
+           "another task; writing up to %d and letting the others catch up\n",
+           fdate(), due, due - 1);
+
+  if (frag_walk_only)
+  {
+    /* The hatch that exercises the state machine without writing anything.
+       Since step 3 the output functions do aggregate the sub-boxes, so this is
+       no longer a way of avoiding a wrong catalog: it is a way of timing and
+       instrumenting the causal loop alone. */
+    while (*iout_written < due)
+    {
+      if (!ThisTask)
+        printf("[FRAG_OMP walk] output %d (z=%7.4f) is due here; not written\n",
+               *iout_written, outputs.z[*iout_written]);
+      (*iout_written)++;
+    }
+    return 0;
+  }
+
+  while (*iout_written < due)
+  {
+    int iout = *iout_written;
+
+    cputmp = MPI_Wtime();
+
+    if (!ThisTask)
+      printf("[%s] Writing output at z=%f\n", fdate(),
+             outputs.z[iout]);
+
+    fflush(stdout);
+    MPI_Barrier(MPI_COMM_WORLD);
+
+    /* halo catalog */
+    if (write_catalog(iout))
+      return 1;
+
+#ifdef FRAG_INSTRUMENT
+    /* LOCALITY Metric G: scan final halos at this output redshift. The group
+       state here corresponds exactly to outputs.F[iout] (same F used by
+       write_catalog), so q2x() places members at the correct Eulerian
+       positions. Read-only: never mutates groups/frag/linking_list.
+
+       One pass per sub-box, like the catalog: the scan reads only per-arena
+       pointers (groups, linking_list, frag_pos, subbox) and accumulates into
+       the rank-wide histograms of fragi_z[], so the sum over the arenas is the
+       same quantity that R*T ranks would have accumulated. */
+    for (int isub = 0; isub < FRAG_NSUB; isub++)
+    {
+      FRAG_BIND(isub);
+      fragi_scan_final_halos(iout, outputs.F[iout]);
+    }
+#endif
+
+    /* halo mass function */
+    if (compute_mf(iout))
+      return 1;
+
+    /* merger histories, only at the last redshift */
+    if (iout == outputs.n - 1)
+    {
+      if (write_histories())
+        return 1;
+    }
+
+    cputime.io += MPI_Wtime() - cputmp;
+
+    (*iout_written)++;
+  }
+
+  /* The output functions bind each sub-box in turn and do not restore
+     anything: leave a defined one bound for whoever comes next. */
+  FRAG_BIND(0);
+
+  return 0;
+}
+
 int fragment()
 {
   /* This function is the driver for fragmentation of collapsed medium
      and construction of halo catalogs */
 
-  int Npeaks, Ngood;
 #ifndef CLASSIC_FRAGMENTATION
   unsigned int nadd[2];
 #endif
   double BestPredPeakFactor;
   unsigned long long mynadd[2], nadd_all[2];
   double tmp;
+
+  if (frag_dump_subbox < 0)
+    frag_dump_subbox = (getenv("FRAG_OMP_DUMP_SUBBOX") != NULL);
+  if (frag_distribute_only < 0)
+    frag_distribute_only = (getenv("FRAG_OMP_DISTRIBUTE_ONLY") != NULL);
+  if (frag_walk_only < 0)
+    frag_walk_only = (getenv("FRAG_OMP_WALK_ONLY") != NULL);
 
   /* timing */
   cputime.frag = MPI_Wtime();
@@ -206,8 +428,13 @@ int fragment()
       if (!ThisTask)
         printf("[%s] Creating map of needed particles\n", fdate());
 
-      if (create_map())
-        return 1;
+      for (int isub = 0; isub < FRAG_NSUB; isub++)
+      {
+        FRAG_BIND(isub);
+        if (create_map())
+          return 1;
+        FRAG_SAVE(isub);
+      }
 
       /* the rest of the first turn is skipped if there are PBCs in all directions */
       if (all_pbc)
@@ -220,7 +447,18 @@ int fragment()
       if (!ThisTask)
         printf("[%s] Updating map of needed particles\n", fdate());
 
-      update_map(nadd);
+      /* update_map() zeroes its own output, so the per-sub-box counts have to
+         be accumulated here to give the rank total that gets reduced below */
+      nadd[0] = nadd[1] = 0;
+      for (int isub = 0; isub < FRAG_NSUB; isub++)
+      {
+        unsigned int nadd_sub[2];
+        FRAG_BIND(isub);
+        update_map(nadd_sub);
+        nadd[0] += nadd_sub[0];
+        nadd[1] += nadd_sub[1];
+        FRAG_SAVE(isub);
+      }
 
       mynadd[0] = nadd[0];
       mynadd[1] = nadd[1];
@@ -246,35 +484,59 @@ int fragment()
 
 #endif
 
-    tmp = MPI_Wtime();
+    frag_pass_totals tot = {0};
+    tot.Nstored_min = UINT_MAX;
 
-    /* distribution of products from the fft space to the subbox space */
-    map_to_be_used = 0;
-    if (!turn)
-      subbox.Nneeded = 0;
+    /* distribution of products from the fft space to the subbox space,
+       one pass per sub-box; every rank is in the same pass at the same
+       time, so the collectives inside distribute stay in lockstep */
+    for (int isub = 0; isub < FRAG_NSUB; isub++)
+    {
+      FRAG_BIND(isub);
+
+      tmp = MPI_Wtime();
+
+      map_to_be_used = 0;
+      if (!turn)
+        subbox.Nneeded = 0;
 #ifdef USE_DISTRIBUTE_ALLTOALL
-    if (distribute_alltoall())
+      if (distribute_alltoall())
 #else
-    if (distribute())
+      if (distribute())
 #endif
-      return 1;
+        return 1;
 
-    tmp = MPI_Wtime() - tmp;
+      tot.t_distr += MPI_Wtime() - tmp;
+
+      tot.Nstored += subbox.Nstored;
+      if (subbox.Nstored < tot.Nstored_min)
+        tot.Nstored_min = subbox.Nstored;
+      if (subbox.Nstored > tot.Nstored_max)
+        tot.Nstored_max = subbox.Nstored;
+      if (subbox.Nneeded > tot.Nneeded_max)
+        tot.Nneeded_max = subbox.Nneeded;
+
+      FRAG_SAVE(isub);
+    }
+
+    tmp = tot.t_distr;
     cputime.distr += tmp;
 
     if (!ThisTask)
       printf("[%s] Re-distribution of products done, cputime = %14.6f\n", fdate(), tmp);
 
 #ifndef CLASSIC_FRAGMENTATION
-    if (subbox.Nneeded > subbox.Nalloc)
+    if (tot.Nneeded_max > subbox.Nalloc)
     {
+      /* Nneeded_max is the worst sub-box of this rank: Nalloc is sized per
+         sub-box, so the budget advice must be driven by the worst one */
       if (turn)
       {
         printf("CRITICAL WARNING in Task %d: it allocated %d but received %d particles\n",
-               ThisTask, subbox.Nalloc, subbox.Nneeded);
-        printf("The required overhead is %f\n", (float)subbox.Nneeded / (float)MyGrids[0].ParticlesPerTask);
+               ThisTask, subbox.Nalloc, tot.Nneeded_max);
+        printf("The required overhead is %f\n", (float)tot.Nneeded_max / (float)MyGrids[0].ParticlesPerTask);
         printf("Please increase MaxMemPerParticle by at least %d and start again\n",
-               (int)((float)(subbox.Nneeded - subbox.Nalloc) / (float)MyGrids[0].ParticlesPerTask *
+               (int)((float)(tot.Nneeded_max - subbox.Nalloc) / (float)MyGrids[0].ParticlesPerTask *
                      (sizeof(product_data) + FRAGFIELDS * sizeof(int))) +
                    1 + (int)params.MaxMemPerParticle);
         if (params.ExitIfExtraParticles)
@@ -283,18 +545,20 @@ int fragment()
       else
       {
         printf("ERROR in Task %d: the number of allocated particles (%d) is WAY too small! I need at least %d\n",
-               ThisTask, subbox.Nalloc, subbox.Nneeded);
-        printf("The required overhead is %f\n", (float)subbox.Nneeded / (float)MyGrids[0].ParticlesPerTask);
+               ThisTask, subbox.Nalloc, tot.Nneeded_max);
+        printf("The required overhead is %f\n", (float)tot.Nneeded_max / (float)MyGrids[0].ParticlesPerTask);
         printf("Please increase MaxMemPerParticle to at least %d and start again\n",
-               (int)((float)(subbox.Nneeded - subbox.Nalloc) / (float)MyGrids[0].ParticlesPerTask *
+               (int)((float)(tot.Nneeded_max - subbox.Nalloc) / (float)MyGrids[0].ParticlesPerTask *
                      (sizeof(product_data) + FRAGFIELDS * sizeof(int))) +
                    1 + (int)params.MaxMemPerParticle);
         return 1;
       }
     }
 
-    /* memory checks on the redistributed particles */
-    mynadd[0] = subbox.Nstored;
+    /* memory checks on the redistributed particles.  Each rank contributes
+       the sum over its own sub-boxes, so the reduced value is the one R*T
+       ranks would report. */
+    mynadd[0] = tot.Nstored;
     MPI_Reduce(mynadd, nadd_all, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
 
     if (!ThisTask)
@@ -302,8 +566,10 @@ int fragment()
              fdate(), (turn ? "Second" : "First"), (unsigned long long)nadd_all[0],
              (float)nadd_all[0] / (float)MyGrids[0].Ntotal, tmp);
 
-    mynadd[0] = subbox.Nstored;
+    /* smallest/largest overhead is per sub-box, not per rank */
+    mynadd[0] = tot.Nstored_min;
     MPI_Reduce(mynadd, nadd_all, 1, MPI_UNSIGNED_LONG_LONG, MPI_MIN, 0, MPI_COMM_WORLD);
+    mynadd[0] = tot.Nstored_max;
     MPI_Reduce(mynadd, nadd_all + 1, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
 
     if (!ThisTask)
@@ -315,7 +581,7 @@ int fragment()
     if (turn)
     {
       unsigned int maxNneeded;
-      MPI_Reduce(&subbox.Nneeded, &maxNneeded, 1, MPI_UNSIGNED, MPI_MAX, 0, MPI_COMM_WORLD);
+      MPI_Reduce(&tot.Nneeded_max, &maxNneeded, 1, MPI_UNSIGNED, MPI_MAX, 0, MPI_COMM_WORLD);
       MPI_Bcast(&maxNneeded, 1, MPI_UNSIGNED, 0, MPI_COMM_WORLD);
 
       if (subbox.Nalloc > (unsigned int)(1.5 * maxNneeded))
@@ -344,6 +610,19 @@ int fragment()
       }
     }
 
+#endif
+
+    /* Second per-sub-box phase: fold the update map into the loaded-particle
+       map, sort by collapse time, count the peaks and clear the group arrays.
+       All of this is arena-local; the reductions that follow are not, so they
+       sit outside the loop exactly as they sit outside the ranks in MPI. */
+    for (int isub = 0; isub < FRAG_NSUB; isub++)
+    {
+      int ngood_sub;
+
+      FRAG_BIND(isub);
+
+#ifndef CLASSIC_FRAGMENTATION
     /* sets or updates the map of potentially loaded particles */
     if (!turn)
       for (int i = 0; i < subbox.maplength; i++)
@@ -386,26 +665,49 @@ int fragment()
 
 #endif
 
-    /* counts the number of peaks in the sub-volume to know the number of groups */
-    Npeaks = count_peaks(&Ngood);
+      /* counts the number of peaks in the sub-volume to know the number of groups */
+      subbox.Npeaks = count_peaks(&ngood_sub);
+      subbox.NgoodPeaks = ngood_sub;
+      tot.Npeaks += (unsigned long long)subbox.Npeaks;
+      tot.NgoodPeaks += (unsigned long long)subbox.NgoodPeaks;
 
-    mynadd[0] = Ngood;
-    mynadd[1] = Npeaks;
+      /* the number of peaks was supposed to be at most 1/10 of the number of
+         particles (we need space for Npeaks+2 groups).  The verdict is recorded
+         and acted upon AFTER the reduction below: returning from inside the loop
+         would leave the other ranks waiting in MPI_Reduce. */
+      if (subbox.Npeaks + 2 > (int)subbox.PredNpeaks)
+      {
+        printf("ERROR on task %d, sub-box %d: the number of peaks %d exceeds the predicted one (%d)\n",
+               ThisTask, ThisTask * FRAG_NSUB + isub, subbox.Npeaks, subbox.PredNpeaks);
+        printf("      Please increase PredPeakFactor and restart\n");
+        tot.fail_peaks = 1;
+      }
+
+      /* sets arrays to zero */
+      memset(group_ID, 0, subbox.Nalloc * sizeof(int));
+      memset(linking_list, 0, subbox.Nalloc * sizeof(int));
+      memset(groups, 0, subbox.PredNpeaks * sizeof(group_data));
+      memset(wheretoplace_mycat, 0, subbox.PredNpeaks * sizeof(histories_data));
+#ifdef PLC
+      memset(plcgroups, 0, plc.Nmax * sizeof(plcgroup_data));
+#endif
+
+      frag_dump_state(turn, "after-peaks");
+      FRAG_SAVE(isub);
+    }
+
+    mynadd[0] = tot.NgoodPeaks;
+    mynadd[1] = tot.Npeaks;
     MPI_Reduce(mynadd, nadd_all, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
 
     if (!ThisTask)
     {
       printf("[%s] Task 0 found %d peaks, %d in the well resolved region. Total number of peaks: %llu\n",
-             fdate(), Npeaks, Ngood, (unsigned long long)nadd_all[0]);
+             fdate(), (int)tot.Npeaks, (int)tot.NgoodPeaks, (unsigned long long)nadd_all[0]);
     }
 
-    /* the number of peaks was supposed to be at most 1/10 of the number of particles
-(we need space for Npeaks+2 groups) */
-    if (Npeaks + 2 > subbox.PredNpeaks)
+    if (tot.fail_peaks)
     {
-      printf("ERROR on task %d: the number of peaks %d exceeds the predicted one (%d)\n",
-             ThisTask, Npeaks, subbox.PredNpeaks);
-      printf("      Please increase PredPeakFactor and restart\n");
       fflush(stdout);
       return 1;
     }
@@ -416,46 +718,92 @@ int fragment()
       BestPredPeakFactor = (double)nadd_all[1] / (double)MyGrids[0].ParticlesPerTask * 6.0;
     }
 
-    /* sets arrays to zero */
-    memset(group_ID, 0, subbox.Nalloc * sizeof(int));
-    memset(linking_list, 0, subbox.Nalloc * sizeof(int));
-    memset(groups, 0, subbox.PredNpeaks * sizeof(group_data));
-    memset(wheretoplace_mycat, 0, subbox.PredNpeaks * sizeof(histories_data));
-#ifdef PLC
-    memset(plcgroups, 0, plc.Nmax * sizeof(plcgroup_data));
-#endif
+    if (turn && frag_distribute_only)
+    {
+      if (!ThisTask)
+      {
+        printf("[FRAG_OMP] FRAG_OMP_DISTRIBUTE_ONLY is set: the redistribution and\n");
+        printf("           sorting phase completed for all %d sub-box(es) per rank.\n", FRAG_NSUB);
+        printf("           Stopping here, before the causal loop, which still walks a\n");
+        printf("           single sub-box.  This is a diagnostic run: NO catalog is written.\n");
+      }
+      fflush(stdout);
+      return 1;
+    }
 
 #ifndef CLASSIC_FRAGMENTATION
     if (!turn)
     {
 
-      /* quick fragmentation is done in a shot */
+      /* quick fragmentation is done in a shot, one sub-box at a time */
       tmp = MPI_Wtime();
 
-      /* quickly generates the group catalogue */
-      if (quick_build_groups(Npeaks))
-        return 1;
+      for (int isub = 0; isub < FRAG_NSUB; isub++)
+      {
+        FRAG_BIND(isub);
+
+        /* quickly generates the group catalogue */
+        if (quick_build_groups(subbox.Npeaks))
+          return 1;
+
+#ifdef SNAPSHOT
+        /* Reset the zacc values written during quick_build_groups for THIS
+           sub-box.  The full fragmentation below recomputes halo memberships
+           and accretion times consistently.  The bound is frag_Nalloc, not
+           memory.frag_prods/sizeof(product_data): under FRAG_OMP the latter is
+           the sum over the T arenas while frag points at one of them, so
+           striding past the end would write through groups[], the maps and the
+           arenas that follow -- inside main_memory, hence invisible to ASan.
+           See the matching note in allocations.c. */
+        for (unsigned int i = 0; i < frag_Nalloc; i++)
+          frag[i].zacc = (PRODFLOAT)-1;
+#endif
+
+        frag_dump_state(turn, "after-quick");
+        FRAG_SAVE(isub);
+      }
 
       tmp = MPI_Wtime() - tmp;
       cputime.group += tmp;
       if (!ThisTask)
         printf("[%s] Quick fragmentation done, cputime = %14.6f\n", fdate(), tmp);
-
-#ifdef SNAPSHOT
-      /* Reset any zacc values written during quick_build_groups.
-         The full fragmentation run below will recompute halo
-         memberships and accretion times consistently. */
-      {
-        size_t nfrag = memory.frag_prods / sizeof(product_data);
-        for (size_t i = 0; i < nfrag; i++)
-          frag[i].zacc = (PRODFLOAT)-1;
-      }
-#endif
     }
     else
 #endif
     {
-      /* full fragmentation is done segmenting the redshift interval */
+      /* full fragmentation is done segmenting the redshift interval.
+
+         Since step 2 this is two nested walks instead of one call.  The T
+         sub-boxes of the rank are walked one after the other -- each is a
+         private causal history, which is the whole point of the design -- but
+         the write of an output is collective and must contain all of them, so
+         it is hoisted out of build_groups() into frag_write_due_outputs().
+         `iout_written` is the rank's cursor into the output list: it is NOT
+         per sub-box, because an output is written once for all of them. */
+      int iout_written = 0;
+
+      /* A sub-box with no stored particle has no behaviour to reproduce: its
+         walk is empty, so it reports DONE at the first segment, while the
+         others are still walking.  In the pure-MPI code that same situation
+         (a rank with Nstored == 0) makes the rank fall out of the causal loop
+         early and issue its collective reduce against the other ranks' next
+         collective -- it cannot work there either, which is why no golden run
+         shows it.  Refuse it here, where the cause is still legible, instead
+         of deadlocking later. */
+      for (int isub = 0; isub < FRAG_NSUB; isub++)
+      {
+        FRAG_BIND(isub);
+        if (subbox.Nstored == 0)
+        {
+          printf("ERROR on Task %d: sub-box %d stored no particle.\n",
+                 ThisTask, ThisTask * FRAG_NSUB + isub);
+          printf("       The causal loop has no defined behaviour for an empty sub-box.\n");
+          printf("       Use fewer sub-boxes (FragThreads) or a larger grid.\n");
+          fflush(stdout);
+          return 1;
+        }
+      }
+
       for (int mysegment = 0; mysegment < ScaleDep.nseg; mysegment++)
       {
         ScaleDep.myseg = mysegment;
@@ -485,23 +833,46 @@ int fragment()
           if (!ThisTask)
             printf("[%s] Starting re-distribution of products\n", fdate());
 
-          map_to_be_used = 1;
-          subbox.Nneeded = 0;
+          /* One pass per sub-box, in global sub-box order, with the
+             collectives inside distribute() kept in that same order on every
+             rank -- the ordering argument is the one in pinocchio.h. */
+          for (int isub = 0; isub < FRAG_NSUB; isub++)
+          {
+            FRAG_BIND(isub);
+
+            map_to_be_used = 1;
+            subbox.Nneeded = 0;
 #ifdef USE_DISTRIBUTE_ALLTOALL
-          if (distribute_alltoall())
+            if (distribute_alltoall())
 #else
-          if (distribute())
+            if (distribute())
 #endif
-            return 1;
-          sort_and_organize();
+              return 1;
+            sort_and_organize();
+
+            FRAG_SAVE(isub);
+          }
 
           tmp = MPI_Wtime() - tmp;
           cputime.distr += tmp;
           if (!ThisTask)
             printf("[%s] Re-distribution of Fmax products done, cputime = %14.6f\n", fdate(), tmp);
 
-          if (recompute_group_velocities())
-            return 1;
+          /* A separate loop, so that the timer above keeps measuring the
+             redistribution alone, as it did before.  This has to run for
+             EVERY sub-box, the ones that have finished their walk included:
+             the redistribution brought in this segment's displacements for
+             the same particles, and the group velocities are averages over
+             them, so a DONE sub-box whose velocities were not refreshed would
+             have its final halos placed with the previous segment's
+             velocities in all the outputs still to come. */
+          for (int isub = 0; isub < FRAG_NSUB; isub++)
+          {
+            FRAG_BIND(isub);
+            if (recompute_group_velocities())
+              return 1;
+            FRAG_SAVE(isub);
+          }
 
           dprintf(VDIAG, 0, "[%s] DIAG segment %d: Nstored=%u after redistribute\n",
                   fdate(), mysegment, subbox.Nstored);
@@ -510,8 +881,121 @@ int fragment()
 
         tmp = MPI_Wtime();
 
-        if (build_groups(Npeaks, ScaleDep.z[mysegment], (mysegment == 0)))
-          return 1;
+        /* ---- walk the sub-boxes of this segment, then write ------------
+           A sub-box stops for one of three reasons (BG_PAUSE_*, pinocchio.h).
+           OUTPUT alone means "an output is due but I can go on", which is
+           what happens when there is a single segment (nseg == 1): the
+           sub-box is walked again after the write.  SEGMENT means it reached
+           the redshift that closes this segment; DONE that its walk is over
+           for good.  On the production path (nseg == outputs.n) the pause and
+           the output coincide, so the first pass returns OUTPUT|SEGMENT for
+           every sub-box and the inner loop runs exactly once. */
+        for (int isub = 0; isub < FRAG_NSUB; isub++)
+        {
+          bg_state_data *S = bg_state_of(isub);
+          /* a sub-box that is DONE stays DONE; the others start this segment
+             with a clean slate */
+          if (!(S->pause_reason & BG_PAUSE_DONE))
+            S->pause_reason = 0;
+        }
+
+        for (;;)
+        {
+          int nleft = 0;
+
+          for (int isub = 0; isub < FRAG_NSUB; isub++)
+          {
+            /* non-zero reason: finished with this segment, or for good */
+            if (bg_state_of(isub)->pause_reason)
+              continue;
+
+            FRAG_BIND(isub);
+            if (build_groups(subbox.Npeaks, ScaleDep.z[mysegment]))
+              return 1;
+            FRAG_SAVE(isub);
+          }
+
+          if (frag_write_due_outputs(&iout_written))
+            return 1;
+
+          if (frag_dump_subbox)
+          {
+            /* The state machine, not the catalogs: one line per sub-box per
+               segment.  What a correct run shows is every sub-box reaching
+               the same iout at every segment, and DONE on all of them at the
+               last one.  Printed by every rank on purpose: the sub-box index
+               is global, so the lines of the different ranks interleave into
+               the picture of the whole decomposition. */
+            for (int isub = 0; isub < FRAG_NSUB; isub++)
+            {
+              bg_state_data *S = bg_state_of(isub);
+              printf("[FRAG_OMP walk] sub=%04d seg=%d/%d iout=%d written=%d "
+                     "cursor=%d/%d reason=%s%s%s\n",
+                     ThisTask * FRAG_NSUB + isub, mysegment, ScaleDep.nseg,
+                     S->iout, iout_written, S->last_z, S->nstep,
+                     (S->pause_reason & BG_PAUSE_OUTPUT) ? "OUTPUT " : "",
+                     (S->pause_reason & BG_PAUSE_SEGMENT) ? "SEGMENT " : "",
+                     (S->pause_reason & BG_PAUSE_DONE) ? "DONE" : "");
+            }
+            fflush(stdout);
+          }
+
+          for (int isub = 0; isub < FRAG_NSUB; isub++)
+          {
+            bg_state_data *S = bg_state_of(isub);
+            /* the output it was waiting for has been written: if that was the
+               only reason it stopped, it can carry on inside this segment */
+            S->pause_reason &= ~BG_PAUSE_OUTPUT;
+            if (!S->pause_reason)
+              nleft++;
+          }
+
+          /* The exit has to be COLLECTIVE, because the body is: every pass
+             through this loop calls frag_write_due_outputs(), which reduces
+             across the ranks.  Deciding to leave on this rank's sub-boxes
+             alone would let a rank that has finished stop issuing that
+             collective while the others still expect it -- the same asymmetry
+             the minimum over the ranks removes from the write COUNT, which
+             would come back as a difference in the loop COUNT.  It can only
+             happen when a walk crosses more than one output, i.e. when there
+             is a single segment; with one segment per output every rank
+             leaves on the first pass.  A rank with nothing left to walk keeps
+             taking part until all of them are done. */
+          MPI_Allreduce(MPI_IN_PLACE, &nleft, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+
+          if (!nleft)
+            break;
+        }
+
+        {
+          int ndone = 0;
+          for (int isub = 0; isub < FRAG_NSUB; isub++)
+            if (bg_state_of(isub)->pause_reason & BG_PAUSE_DONE)
+              ndone++;
+
+          if (ndone == FRAG_NSUB)
+          {
+            /* Every sub-box has exhausted its walk.  This is the normal end
+               of every run, not an exception: update_distmap() keeps only
+               particles with Fmax >= outputs.Flast, so in the last segment
+               the pause condition cannot fire and the walk always reaches the
+               last particle.  Run the tail of build_groups here -- after the
+               final write and inside this timing interval, which is where the
+               original ran it. */
+            if (build_groups_finalize())
+              return 1;
+          }
+          else
+          {
+            if (ndone && !ThisTask)
+              printf("WARNING: %d of %d sub-boxes finished their walk at segment %d of %d, "
+                     "before the last one.  This has no equivalent in the pure-MPI code "
+                     "and is not covered by any test.\n",
+                     ndone, FRAG_NSUB, mysegment, ScaleDep.nseg);
+            if (!ThisTask)
+              printf("[%s] Pausing fragmentation process\n", fdate());
+          }
+        }
 
         /* DIAGNOSTIC: count halos at each segment end */
         if (internal.verbose_level >= VDIAG)
@@ -568,6 +1052,21 @@ int fragment()
 
   if (!ThisTask)
     printf("[%s] Finishing fragment, total cputime = %14.6f\n", fdate(), cputime.frag);
+
+  if (frag_walk_only)
+  {
+    if (!ThisTask)
+    {
+      printf("[FRAG_OMP] FRAG_OMP_WALK_ONLY is set: the causal loop ran over all\n");
+      printf("           %d sub-box(es) per rank and the output state machine was\n", FRAG_NSUB);
+      printf("           exercised, but NO catalog was written: the output functions\n");
+      printf("           still serve a single sub-box (step 3).  Exiting with a\n");
+      printf("           failure status so that this run cannot be mistaken for a\n");
+      printf("           complete one.\n");
+    }
+    fflush(stdout);
+    return 1;
+  }
 
 #ifdef SNAPSHOT
   if (params.WriteTimelessSnapshot)

@@ -180,18 +180,33 @@ int organize_main_memory()
   /* FRAGMENTATION PART                                                           */
   /* this is the memory needed to fragment the collapsed medium, including PLC data
      and the map for needed particles on the boundary */
-  memory.groups = subbox.PredNpeaks * sizeof(group_data);
-  ALIGN_MEMORY_BLOCK( memory.groups );
-  memory.groups += subbox.PredNpeaks *  + sizeof(histories_data);
-  ALIGN_MEMORY_BLOCK( memory.groups );
-#ifdef PLC
-  memory.groups += plc.Nmax * sizeof(plcgroup_data);
-  ALIGN_MEMORY_BLOCK( memory.groups );
+  /* Budget for the group/map structures.  With FRAG_OMP the rank owns
+     NFragThreads sub-boxes and needs one such set per sub-box; the sub-boxes
+     can differ in maplength when the grid does not divide evenly, so the
+     budget is the exact SUM over the rank's sub-boxes rather than T times the
+     first one.  With NFragThreads==1 the loop runs once and the arithmetic is
+     identical to the pre-existing code, operation by operation. */
+  memory.groups = 0;
+  for (int isub = 0; isub < NFragThreads; isub++)
+  {
+#ifdef FRAG_OMP
+    if (NFragThreads > 1)
+      setup_subbox_geometry(ThisTask * NFragThreads + isub);
 #endif
-  memory.groups += subbox.maplength*sizeof(unsigned int);
-  ALIGN_MEMORY_BLOCK( memory.groups );
-  memory.groups += subbox.maplength*sizeof(unsigned int);
-  ALIGN_MEMORY_BLOCK( memory.groups );
+    size_t g = subbox.PredNpeaks * sizeof(group_data);
+    ALIGN_MEMORY_BLOCK( g );
+    g += subbox.PredNpeaks *  + sizeof(histories_data);
+    ALIGN_MEMORY_BLOCK( g );
+#ifdef PLC
+    g += plc.Nmax * sizeof(plcgroup_data);
+    ALIGN_MEMORY_BLOCK( g );
+#endif
+    g += subbox.maplength*sizeof(unsigned int);
+    ALIGN_MEMORY_BLOCK( g );
+    g += subbox.maplength*sizeof(unsigned int);
+    ALIGN_MEMORY_BLOCK( g );
+    memory.groups += g;
+  }
 
   /* Here it computes the number of particles it can allocate for the subbox */
   size_t other_mem = memory.prods + memory.groups 
@@ -203,9 +218,12 @@ int organize_main_memory()
   if (other_mem > MyGrids[0].ParticlesPerTask * params.MaxMemPerParticle)
     myNalloc=0;
   else
-   /* -10 is to compensate for remainder in integer division */
-    myNalloc = (MyGrids[0].ParticlesPerTask*params.MaxMemPerParticle - other_mem) 
-      / (sizeof(product_data) + FRAGFIELDS * sizeof(int)) -10;
+   /* -10 is to compensate for remainder in integer division.
+      Nalloc is PER SUB-BOX: the rank's memory has to hold NFragThreads of
+      these arrays, so the per-particle cost is multiplied by the number of
+      sub-boxes the rank owns.  NFragThreads==1 gives the original expression. */
+    myNalloc = (MyGrids[0].ParticlesPerTask*params.MaxMemPerParticle - other_mem)
+      / ((size_t)NFragThreads * (sizeof(product_data) + FRAGFIELDS * sizeof(int))) -10;
 
   /* Nalloc will be the smallest among all tasks */
   MPI_Reduce(&myNalloc, &Nalloc, 1, MPI_UNSIGNED, MPI_MIN, 0, MPI_COMM_WORLD);
@@ -219,15 +237,27 @@ int organize_main_memory()
 
      (a) frag_prods: sizeof(product_data) is not a multiple of ALIGN, so the
          ALIGN pad applied after the frag[] block (carving) must be budgeted. */
-  memory.frag_prods  = Nalloc * sizeof(product_data);
-  ALIGN_MEMORY_BLOCK(memory.frag_prods);
+  /* As for memory.groups above, these are summed over the sub-boxes the rank
+     owns (pos_index is sized on subbox.Npart, which varies between them).
+     NFragThreads==1 reproduces the original arithmetic exactly. */
+  memory.frag_prods  = 0;
+  memory.frag_arrays = 0;
+  for (int isub = 0; isub < NFragThreads; isub++)
+  {
+#ifdef FRAG_OMP
+    if (NFragThreads > 1)
+      setup_subbox_geometry(ThisTask * NFragThreads + isub);
+#endif
+    size_t fp = Nalloc * sizeof(product_data);
+    ALIGN_MEMORY_BLOCK(fp);
+    memory.frag_prods += fp;
   /* (b) frag_arrays: each of the FRAGFIELDS int arrays is ALIGN-padded when
          carved, exactly as already done for memory.groups. */
-  memory.frag_arrays = 0;
-  for (int frag_f = 0; frag_f < FRAGFIELDS; frag_f++) {
-      memory.frag_arrays += Nalloc * sizeof(int);
-      ALIGN_MEMORY_BLOCK(memory.frag_arrays);
-  }
+    size_t fa = 0;
+    for (int frag_f = 0; frag_f < FRAGFIELDS; frag_f++) {
+      fa += Nalloc * sizeof(int);
+      ALIGN_MEMORY_BLOCK(fa);
+    }
   /* (b') pos_index: dense inverse map of sorted_pos used by find_location().
          It is indexed by grid position COORD_TO_INDEX in [0, subbox.Npart),
          so it must be sized at the FULL subbox grid volume (subbox.Npart =
@@ -235,8 +265,15 @@ int organize_main_memory()
          ALIGN-padded) right after sorted_pos, so its size+pad must be
          budgeted here too, otherwise the trailing frag_map / frag_map_update
          buffers spill past the arena (heap-buffer-overflow). */
-  memory.frag_arrays += (size_t)subbox.Npart * sizeof(int);
-  ALIGN_MEMORY_BLOCK(memory.frag_arrays);
+    fa += (size_t)subbox.Npart * sizeof(int);
+    ALIGN_MEMORY_BLOCK(fa);
+    memory.frag_arrays += fa;
+  }
+#ifdef FRAG_OMP
+  /* leave the descriptor on this rank's first sub-box */
+  if (NFragThreads > 1)
+    setup_subbox_geometry(ThisTask * NFragThreads);
+#endif
   /* this is the memory occupied by fragmentation */
   memory.frag_allocated = memory.prods + memory.frag_prods + memory.groups + memory.frag_arrays
 #ifdef RECOMPUTE_DISPLACEMENTS
@@ -279,6 +316,10 @@ int organize_main_memory()
 	  return (size_t)0;
 	}
     }
+
+  /* publish it: every sub-box of every rank uses this same value, and
+     setup_subbox_geometry() restores it into each thread's descriptor */
+  frag_Nalloc = Nalloc;
 
   return Nalloc;
 }
@@ -934,6 +975,75 @@ int deallocate_fft_vectors(int ThisGrid)
   return 0;
 }
 
+#ifdef FRAG_OMP
+/* Points the calling thread's (threadprivate) fragmentation pointers at the
+   arena of local sub-box t, and sets its sub-box descriptor accordingly.
+   After this call every function in build_groups.c / fragment.c operates on
+   that sub-box with no further change: that is the whole trick. */
+void bind_subbox_arena(int t)
+{
+  frag_arena_data *A = frag_arenas + t;
+
+  /* This is NOT bookkeeping: BG_STATE() in build_groups.c resolves to
+     frag_arenas[frag_current_sub].bg, so leaving it stale makes the causal
+     loop read the cursor, the output index, the counters and the weight cache
+     of whatever sub-box was bound before, while frag/groups/maps point at this
+     one.  Set it first, so that anything called from here on already sees the
+     right sub-box. */
+  frag_current_sub = t;
+
+  if (A->valid)
+  {
+    /* resume where this sub-box left off */
+    subbox  = A->sb;
+    ngroups = A->ngroups;
+#ifdef PLC
+    plc     = A->plc;
+#endif
+  }
+  else
+  {
+    setup_subbox_geometry(ThisTask * NFragThreads + t);
+    A->sb    = subbox;
+    A->ngroups = ngroups;
+#ifdef PLC
+    A->plc   = plc;
+#endif
+    A->valid = 1;
+  }
+
+  frag               = A->frag;
+  groups             = A->groups;
+  wheretoplace_mycat = A->wheretoplace_mycat;
+#ifdef PLC
+  plcgroups          = A->plcgroups;
+#endif
+  group_ID           = A->group_ID;
+  linking_list       = A->linking_list;
+  frag_pos           = A->frag_pos;
+  indices            = A->indices;
+  indicesY           = A->indicesY;
+  sorted_pos         = A->sorted_pos;
+  pos_index          = A->pos_index;
+  frag_map           = A->frag_map;
+  frag_map_update    = A->frag_map_update;
+}
+
+/* Write this thread's evolving sub-box state back into slot t.  Needed only
+   when one thread walks several sub-boxes in sequence; a thread that owns a
+   single sub-box for the whole run never loses it. */
+void save_subbox_arena(int t)
+{
+  frag_arena_data *A = frag_arenas + t;
+  A->sb      = subbox;
+  A->ngroups = ngroups;
+#ifdef PLC
+  A->plc     = plc;
+#endif
+  A->valid   = 1;
+}
+#endif
+
 int reallocate_memory_for_fragmentation()
 {
 
@@ -1031,6 +1141,104 @@ int reallocate_memory_for_fragmentation()
 #endif
 
   /* the frag structure follows */
+#ifdef FRAG_OMP
+  /* One arena per sub-box owned by this rank.  Each iteration carves exactly
+     the same sequence of buffers the pure-MPI code carves for one rank, so a
+     thread bound to arena t sees byte-for-byte the layout an MPI rank owning
+     that sub-box would see.  With NFragThreads==1 the loop runs once and the
+     carving order (and therefore every offset) is unchanged. */
+  if (frag_arenas == 0x0)
+  {
+    frag_arenas = (frag_arena_data *)calloc(NFragThreads, sizeof(frag_arena_data));
+    if (frag_arenas == 0x0)
+    {
+      printf("ERROR on task %d: could not allocate %d arena descriptors\n",
+             ThisTask, NFragThreads);
+      fflush(stdout);
+      return 1;
+    }
+  }
+
+  for (int isub = 0; isub < NFragThreads; isub++)
+  {
+    frag_arena_data *A = frag_arenas + isub;
+    if (NFragThreads > 1)
+      setup_subbox_geometry(ThisTask * NFragThreads + isub);
+
+    A->frag = (product_data *)(main_memory + count_memory);
+    count_memory += (size_t)subbox.Nalloc * sizeof(product_data);
+    ALIGN_MEMORY_BLOCK(count_memory);
+
+    start_memory = count_memory;   /* note: AFTER frag, as in the MPI code */
+
+    A->groups = (group_data *)(main_memory + count_memory);
+    count_memory += subbox.PredNpeaks * sizeof(group_data);
+    ALIGN_MEMORY_BLOCK(count_memory);
+    A->wheretoplace_mycat = (void *)(main_memory + count_memory);
+    count_memory += subbox.PredNpeaks * sizeof(histories_data);
+    ALIGN_MEMORY_BLOCK(count_memory);
+#ifdef PLC
+    A->plcgroups = (plcgroup_data *)(main_memory + count_memory);
+    count_memory += plc.Nmax * sizeof(plcgroup_data);
+    ALIGN_MEMORY_BLOCK(count_memory);
+#endif
+    A->group_ID = (int *)(main_memory + count_memory);
+    count_memory += subbox.Nalloc * sizeof(int);
+    ALIGN_MEMORY_BLOCK(count_memory);
+    A->linking_list = (int *)(main_memory + count_memory);
+    count_memory += subbox.Nalloc * sizeof(int);
+    ALIGN_MEMORY_BLOCK(count_memory);
+    A->frag_pos = (int *)(main_memory + count_memory);
+    count_memory += subbox.Nalloc * sizeof(int);
+    ALIGN_MEMORY_BLOCK(count_memory);
+    A->indices = (int *)(main_memory + count_memory);
+    count_memory += subbox.Nalloc * sizeof(int);
+    ALIGN_MEMORY_BLOCK(count_memory);
+    A->indicesY = (int *)(main_memory + count_memory);
+    count_memory += subbox.Nalloc * sizeof(int);
+    ALIGN_MEMORY_BLOCK(count_memory);
+    A->sorted_pos = (int *)(main_memory + count_memory);
+    count_memory += subbox.Nalloc * sizeof(int);
+    ALIGN_MEMORY_BLOCK(count_memory);
+    A->pos_index = (int *)(main_memory + count_memory);
+    count_memory += (size_t)subbox.Npart * sizeof(int);
+    ALIGN_MEMORY_BLOCK(count_memory);
+    A->frag_map = (unsigned int *)(main_memory + count_memory);
+    count_memory += subbox.maplength * sizeof(unsigned int);
+    ALIGN_MEMORY_BLOCK(count_memory);
+    A->frag_map_update = (unsigned int *)(main_memory + count_memory);
+    count_memory += subbox.maplength * sizeof(unsigned int);
+    ALIGN_MEMORY_BLOCK(count_memory);
+
+    /* Deliberately replicates the pure-MPI zeroing, oddity included: the
+       memset starts at frag but is only as long as the groups..frag_map_update
+       region that follows it, so it clears the head of frag and never reaches
+       groups[].  That is where the uninitialised merged_with / mass_at_merger
+       reported in docs/MODIFICHE_DA_TIAGO.md come from.  Reproducing it
+       exactly is the point: changing it here would silently diverge from the
+       MPI reference this work is validated against. */
+    memset((char *)A->frag, 0, count_memory - start_memory);
+    if (getenv("FRAG_ARENA_DEBUG"))
+      printf("[ARENA t%d sub%d] frag=%zu groups=%zu gID=%zu ll=%zu fpos=%zu "
+             "ind=%zu indY=%zu spos=%zu pidx=%zu map=%zu mapu=%zu end=%zu "
+             "Nalloc=%u Npart=%u maplen=%d PredNp=%d\n",
+             ThisTask, isub,
+             (size_t)((char*)A->frag - main_memory), (size_t)((char*)A->groups - main_memory),
+             (size_t)((char*)A->group_ID - main_memory), (size_t)((char*)A->linking_list - main_memory),
+             (size_t)((char*)A->frag_pos - main_memory), (size_t)((char*)A->indices - main_memory),
+             (size_t)((char*)A->indicesY - main_memory), (size_t)((char*)A->sorted_pos - main_memory),
+             (size_t)((char*)A->pos_index - main_memory), (size_t)((char*)A->frag_map - main_memory),
+             (size_t)((char*)A->frag_map_update - main_memory), count_memory,
+             subbox.Nalloc, subbox.Npart, subbox.maplength, subbox.PredNpeaks);
+  }
+
+  if (NFragThreads > 1)
+    setup_subbox_geometry(ThisTask * NFragThreads);
+  /* the master runs on local sub-box 0 until the parallel region opens */
+  bind_subbox_arena(0);
+
+#else
+
   frag = (product_data *)(main_memory + count_memory);
   count_memory += memory.frag_prods;
   ALIGN_MEMORY_BLOCK(count_memory);
@@ -1083,14 +1291,46 @@ int reallocate_memory_for_fragmentation()
 
   memset((char *)frag, 0, count_memory - start_memory);
 
+  if (getenv("FRAG_ARENA_DEBUG"))
+    printf("[ARENA t%d sub%d] frag=%zu groups=%zu gID=%zu ll=%zu fpos=%zu "
+           "ind=%zu indY=%zu spos=%zu pidx=%zu map=%zu mapu=%zu end=%zu "
+           "Nalloc=%u Npart=%u maplen=%d PredNp=%d\n",
+           ThisTask, 0,
+           (size_t)((char*)frag - main_memory), (size_t)((char*)groups - main_memory),
+           (size_t)((char*)group_ID - main_memory), (size_t)((char*)linking_list - main_memory),
+           (size_t)((char*)frag_pos - main_memory), (size_t)((char*)indices - main_memory),
+           (size_t)((char*)indicesY - main_memory), (size_t)((char*)sorted_pos - main_memory),
+           (size_t)((char*)pos_index - main_memory), (size_t)((char*)frag_map - main_memory),
+           (size_t)((char*)frag_map_update - main_memory), count_memory,
+           subbox.Nalloc, subbox.Npart, subbox.maplength, subbox.PredNpeaks);
+
+#endif /* FRAG_OMP */
+
 #ifdef SNAPSHOT
   /* Initialize frag[].zacc to sentinel -1 to match products[] semantics.
-     Other fields are correctly zero-initialized by the memset above. */
+     Other fields are correctly zero-initialized by the memset above.
+
+     The bound must be this ARENA's particle count, not memory.frag_prods /
+     sizeof(product_data): under FRAG_OMP that quantity is the sum over the T
+     arenas, while frag points at one of them.  Striding past the end of an
+     arena would write floats through groups[], the maps and every arena that
+     follows -- all inside main_memory, so invisible to AddressSanitizer.
+     (It happens to be harmless at T==1 only because the ALIGN pad is smaller
+     than sizeof(product_data), so the division lands exactly on Nalloc.) */
+#ifdef FRAG_OMP
+  for (int isub = 0; isub < NFragThreads; isub++)
+  {
+    product_data *F = frag_arenas[isub].frag;
+    for (unsigned int i = 0; i < frag_Nalloc; i++)
+      F[i].zacc = (PRODFLOAT)-1;
+  }
+#else
   {
     size_t nfrag = memory.frag_prods / sizeof(product_data);
     for (size_t i = 0; i < nfrag; i++)
       frag[i].zacc = (PRODFLOAT)-1;
   }
+#endif
 #endif
 
   return 0;

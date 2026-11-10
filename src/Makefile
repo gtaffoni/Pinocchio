@@ -51,6 +51,10 @@ SCOREP       ?= NO
 NSIGHT       ?= NO
 ENERGY_CPU   ?= NO
 ENERGY_GPU   ?= NO
+# PLC=NO builds without the past light-cone.  The repo default stays YES; the
+# FRAG_OMP acceptance tests use PLC=NO because the light-cone is the one part of
+# the fragmentation whose per-sub-box state has not been migrated yet.
+PLC          ?= YES
 ####################################################################
 
 ########## Feature toggles (preprocessor definitions) ##########
@@ -75,7 +79,9 @@ OPTIONS += -DTHREE_LPT
 # -DMASS_MAPS_FILTER_UNCOLLAPSED  Keep only entries with Z_PLC > Z_ACC (requires SNAPSHOT).
 # -DMASS_MAPS_THREAD_ACCUM     Use per-thread HEALPix accumulators to reduce atomics.
 # -DDISP_HISTOGRAM             Optional: write displacement magnitude histograms (debug/QA).
+ifeq ($(PLC), YES)
 OPTIONS += -DPLC
+endif
 #OPTIONS += -DMASS_MAPS
 #OPTIONS += -DHAVE_CFITSIO
 #OPTIONS += -DMASS_MAPS_FILTER_UNCOLLAPSED  # Z_PLC > Z_ACC (requires SNAPSHOT)
@@ -139,6 +145,10 @@ OPTIONS += -DNORADIATION
 
 #########################################################################################
 #########################################################################################
+
+ifeq ($(PLC)$(findstring -DMASS_MAPS,$(OPTIONS)),NO-DMASS_MAPS)
+$(error "MASS_MAPS requires PLC: build with PLC=YES or comment out -DMASS_MAPS")
+endif
 
 ifeq ($(SCOREP)$(ENERGY_CPU),YESYES)
 $(error "Score-P and PMT are mutually exclusive")
@@ -212,6 +222,18 @@ ifeq ($(FRAG_INSTRUMENT), YES)
 #   Produces extra files pinocchio.<RunFlag>.{fraginstr,locality}.out
 #   Enable with:  make FRAG_INSTRUMENT=YES ...
 OPTIONS += -DFRAG_INSTRUMENT
+endif
+
+ifeq ($(FRAG_OMP), YES)
+# -----------------------------------------------
+# - Sub-box decomposition of the fragmentation across OpenMP threads.
+#   Threads do exactly what MPI ranks already do: own sub-box plus own
+#   boundary layer, private state, no reconciliation.  R ranks x T threads
+#   must give byte-identical catalogs to (R*T) ranks x 1 thread; that
+#   equivalence is the acceptance test.  See the FRAG_OMP block in
+#   pinocchio.h for the invariant that must not be broken.
+#   Enable with:  make FRAG_OMP=YES ...   (requires OMP=YES)
+OPTIONS += -DFRAG_OMP
 endif
 
 #######################################################
@@ -398,6 +420,27 @@ GSL_INCL    = -I$(SPACKHOME)/include
 HEFFTE_DIR  = $(SPACKHOME)
 HEFF_LIBR   = -L$(SPACKHOME)/lib -lheffte
 HEFF_INCL   = -I$(SPACKHOME)/include
+endif
+
+###################### MAGELLANUS ######################
+
+ifeq ($(SYSTYPE), Magellanus)
+CC          =  mpicc
+CDEBUG      =  -Wall -g #$(OMP_FLAG)
+#COPTIMIZED  =  -g -O3 -march=native -mp=multicore,gpu -gpu=ccnative -target=gpu #$(OMP_FLAG)
+COPTIMIZED  =  -O3 -march=native $(OMP_FLAG) $(GPU_FLAG)
+#COPTIMIZED  =  -g -O3 -march=native -mp=multicore $(OMP_FLAG)
+#COPTIMIZED  =  -g -O0 -march=native
+FFTW_LIBR   =  -L/data/NVC_LIB/FFT_lib/fftw-3.3.10/local/lib -lfftw3_mpi -lfftw3 $(OMP_FFTW)
+FFTW_INCL   = -I/data/NVC_LIB/FFT_lib/fftw-3.3.10/local/include
+HEFF_LIBR   = -L/data/NVC_LIB/FFT_lib/heffte/local/lib -lheffte
+HEFF_INCL   = -I/data/NVC_LIB/FFT_lib/heffte/local/include
+PFFT_LIBR   = -L/data/NVC_LIB/FFT_lib/pfft/pfft-1.0.8-alpha/local/lib -lpfft
+PFFT_INCL   = -I/data/NVC_LIB/FFT_lib/pfft/pfft-1.0.8-alpha/local/include
+MPI_LIBR    =
+MPI_INCL    =
+GSL_LIBR    = -L/data/NVC_LIB/gsl-2.8/local/lib -lgsl -lgslcblas
+GSL_INCL    = -I/data/NVC_LIB/gsl-2.8/local/include
 endif
 
 ########## System-specific Configuration end ##########

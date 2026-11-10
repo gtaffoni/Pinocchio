@@ -31,6 +31,27 @@
 
 int ThisTask,NTasks;
 
+/* FRAG_OMP: the fragmentation is decomposed into NTasks*NFragThreads sub-boxes
+   in ONE go (not hierarchically), and rank r owns the NFragThreads sub-boxes
+   with global index [r*NFragThreads, (r+1)*NFragThreads).  NFragThreads==1
+   reproduces the pure-MPI decomposition exactly.
+   frag_nbox[] and frag_sizeG are the shared results of the factorisation:
+   they must NOT be threadprivate, every thread of the rank reads the same
+   decomposition and then carves its own sub-box out of it. */
+int NFragThreads = 1;
+int frag_nbox[3] = {0,0,0};
+double frag_sizeG = 0.0;
+/* Nalloc is the MPI-wide minimum and is therefore the same for every sub-box;
+   keep a shared copy so that setup_subbox_geometry() can restore it into each
+   thread's private descriptor. */
+unsigned int frag_Nalloc = 0;
+#ifdef FRAG_OMP
+/* one carved arena per sub-box owned by this rank; shared, each thread binds
+   its own entry to its threadprivate pointers via bind_subbox_arena() */
+frag_arena_data *frag_arenas = 0x0;
+int frag_current_sub = 0;
+#endif
+
 //int            pfft_flags_c2r, pfft_flags_r2c;
 MPI_Comm        FFT_Comm;
 internal_data   internal;

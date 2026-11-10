@@ -88,23 +88,39 @@ void set_weight(pos_data *);
 #include <gsl/gsl_spline.h>
 #include "def_splines.h" /* SP_GROW1/2/31/32 indices into SPLINE[] */
 
-/* cached per-particle growth weights, indexed by frag[] index (0..Nstored-1) */
-typedef struct
-{
-  PRODFLOAT w;
-#ifdef TWO_LPT
-  PRODFLOAT w2;
-#ifdef THREE_LPT
-  PRODFLOAT w31, w32;
-#endif
-#endif
-} frag_weight_t;
+/* frag_weight_t is declared in pinocchio.h: the cache is part of the
+   per-sub-box state (bg_state_data). */
 
-static frag_weight_t *frag_weights = NULL; /* sized frag_weights_cap            */
-static int frag_weights_cap = 0;           /* allocated capacity                 */
-static int frag_weights_n = 0;             /* number of valid entries [0,n)      */
-static int frag_weights_valid = 0;         /* 1 if cache holds current segment   */
-static int frag_weights_seg = -1;          /* segment the cache was built for    */
+/* The weight cache and the build_groups loop state live in bg_state_data, one
+   instance per sub-box (see pinocchio.h).  BG_STATE() yields the instance of
+   the sub-box this thread is currently bound to; without FRAG_OMP there is a
+   single instance and the behaviour is exactly the former `static` one. */
+#ifdef FRAG_OMP
+#define BG_STATE() (&frag_arenas[frag_current_sub].bg)
+#else
+static bg_state_data bg_single_state = { .weights_seg = -1 };
+#define BG_STATE() (&bg_single_state)
+#endif
+
+/* The caller (fragment.c) drives the walk of the T sub-boxes and has to read
+   their progress -- why each one stopped, and how far its output index got.
+   It cannot use BG_STATE(), which resolves through the thread's current
+   binding; it needs the state of a NAMED sub-box, whichever one is bound. */
+bg_state_data *bg_state_of(int isub)
+{
+#ifdef FRAG_OMP
+  return &frag_arenas[isub].bg;
+#else
+  (void)isub;
+  return &bg_single_state;
+#endif
+}
+
+#define frag_weights       (BG_STATE()->weights)
+#define frag_weights_cap   (BG_STATE()->weights_cap)
+#define frag_weights_n     (BG_STATE()->weights_n)
+#define frag_weights_valid (BG_STATE()->weights_valid)
+#define frag_weights_seg   (BG_STATE()->weights_seg)
 
 #ifdef FRAG_INSTRUMENT
 #include "frag_instrument.h"
@@ -225,6 +241,15 @@ static void frag_precompute_weights(int nstored)
 #endif
 #endif
 
+  /* Hoist frag out of the parallel region.  Under FRAG_OMP the global frag is
+     threadprivate, so a worker thread entering this region would see ITS OWN
+     copy -- which is uninitialised, because only the thread that owns the
+     sub-box ever binds it.  Reading it through a shared local keeps every
+     thread on the sub-box being precomputed.  Harmless without FRAG_OMP.
+     Any future parallel region in the fragmentation must do the same for the
+     threadprivate state it touches. */
+  const product_data *const frag_loc = frag;
+
 #pragma omp parallel
   {
     /* thread-private GSL accelerators -> no race on the shared global ACCEL[] */
@@ -240,7 +265,7 @@ static void frag_precompute_weights(int nstored)
 #pragma omp for schedule(static)
     for (int ind = 0; ind < nstored; ind++)
     {
-      const double z = (double)frag[ind].Fmax - 1.0;
+      const double z = (double)frag_loc[ind].Fmax - 1.0;
 
       double Dz = frag_GrowingMode_ts(z, a1);
       if (!seg)
@@ -313,7 +338,7 @@ int store_PLC(PRODFLOAT);
 double find_brent(double, double);
 #endif
 
-int build_groups(int Npeaks, double zstop, int first_call)
+int build_groups(int Npeaks, double zstop)
 {
 
   /* The algorithm for group construction runs as follows:
@@ -335,7 +360,27 @@ int build_groups(int Npeaks, double zstop, int first_call)
    */
 
   int merge[NV][NV], neigh[NV], fil_list[NV][4];
-  static int iout, nstep, nstep_p;
+  /* The loop cursor, the output index, the counters and the PLC schedule used
+     to be `static` locals.  They are per-SUB-BOX progress, so they now live in
+     bg_state_data, which travels with the arena.  The aliases below keep the
+     body of the function unchanged; they are #undef'd at the end of the
+     function so the rest of the file is unaffected. */
+#define iout            (BG->iout)
+#define nstep           (BG->nstep)
+#define nstep_p         (BG->nstep_p)
+#define last_z          (BG->last_z)
+#define counters        (BG->counters)
+#define started         (BG->started)
+#define pause_reason    (BG->pause_reason)
+#ifdef PLC
+#define plc_started     (BG->plc_started)
+#define last_check_done (BG->last_check_done)
+#define NextF_PLC       (BG->NextF_PLC)
+#define DeltaF_PLC      (BG->DeltaF_PLC)
+#define plc_span_start  (BG->plc_span_start)
+#endif
+  bg_state_data *const BG = BG_STATE();
+
   int nn, ifil, this_z, neigrp, nf, pos;
   int iz, i1, j1, k1, skip;
   int ig3, small, large, to_group, accgrp, ig1, ig2;
@@ -344,7 +389,6 @@ int build_groups(int Npeaks, double zstop, int first_call)
   int merge_flag;
   int ibox, jbox, kbox;
 
-  static int last_z = 0;
 
   /*
     counters of various events:
@@ -360,12 +404,9 @@ int build_groups(int Npeaks, double zstop, int first_call)
     14 number of good halos
   */
 
-  static unsigned long long counters[NCOUNTERS], all_counters[NCOUNTERS];
 
 #ifdef PLC
-  static int plc_started = 0, last_check_done = 0;
   int irep, save, mysave, storex, storey, storez;
-  static double NextF_PLC, DeltaF_PLC;
   double aa, bb, Fplc;
   /* PLC timing.  plc_t0 is the per-region start stamp: cputime.plc accumulates
      the time ACTUALLY spent inside the three PLC regions (periodic sync/write,
@@ -386,10 +427,14 @@ int build_groups(int Npeaks, double zstop, int first_call)
      Their sum is cputime.plc up to the negligible residue of the printf's and
      of the PBC save/restore. */
   double plc_t0, plc_tsub, plc_io_in_region;
-  static double plc_span_start = 0.0;
 #endif
 
-  if (first_call)
+  /* Why this is the sub-box's own flag and not an argument any more: with a
+     single segment (RECOMPUTE_DISPLACEMENTS off, ScaleDep.nseg == 1) the
+     caller re-enters this function several times inside that one segment,
+     once per output that falls due, so no quantity the caller can compute
+     tells "first entry" apart from "re-entry". */
+  if (!started)
   {
     /* this part contains initializations that should be done at
        first call */
@@ -405,10 +450,7 @@ int build_groups(int Npeaks, double zstop, int first_call)
 
     /* sets the counter to zero */
     for (i1 = 0; i1 < NCOUNTERS; i1++)
-    {
       counters[i1] = 0;
-      all_counters[i1] = 0;
-    }
 
     if (!ThisTask)
       printf("[%s] Starting the fragmentation process to redshift %7.4f\n", fdate(), zstop);
@@ -427,6 +469,12 @@ int build_groups(int Npeaks, double zstop, int first_call)
     nstep = subbox.Nstored;
 #endif
     nstep_p = nstep / 20;
+    /* Guard, not a behaviour change: for nstep >= 20 this is exactly
+       nstep / 20, and below that the percentage printf in the loop divided by
+       zero.  Sub-boxes small enough to hit it are refused in fragment.c, but a
+       division by zero is not an acceptable way to find out. */
+    if (nstep_p == 0)
+      nstep_p = 1;
 
 #ifdef PLC
     /* initialization of the root finding routine used by the PLC code */
@@ -439,11 +487,19 @@ int build_groups(int Npeaks, double zstop, int first_call)
     plc.Nstored = plc.Nstored_last = 0;
 #endif
 
-    first_call = 0;
+    started = 1;
 
 #ifdef FRAG_INSTRUMENT
     /* allocate footprint buffer for at most all stored particles of this task;
-       counters reset to zero */
+       counters reset to zero.
+       The free() is needed since step 2: fragi_recs and fragi_ctr are plain
+       globals, not per-sub-box state, so with T sub-boxes this runs T times
+       and without it each run would overwrite -- and leak -- the previous
+       buffer.  It also means that at T>1 the instrumentation report describes
+       the LAST sub-box walked, not the rank: making FRAG_INSTRUMENT per
+       sub-box is out of the scope of step 2, and it is a diagnostic build
+       flag. */
+    fragi_free();
     fragi_init(subbox.Nstored);
     if (!ThisTask)
       printf("[%s] [FRAG_INSTRUMENT] instrumentation ON, capacity=%d records\n",
@@ -1292,61 +1348,72 @@ through the PLC since last time */
                                 CLOSING THE CYCLE
      ************************************************************************/
 
-    /* prints the fraction of steps done */
-    if (!ThisTask && !(this_z % nstep_p))
+    /* prints the fraction of steps done.  Only meaningful for nstep >= 20: the
+       minimum of 1 forced on nstep_p above keeps the modulo from dividing by
+       zero, but it would then print this_z*5 as a percentage, which runs well
+       past 100.  Nothing to print rather than nonsense. */
+    if (!ThisTask && nstep >= 20 && !(this_z % nstep_p))
       printf("[%s] *** %3d%% done, F = %6.2f,  z = %6.2f\n", fdate(),
              this_z / (nstep_p) * 5, frag[iz].Fmax,
              frag[iz].Fmax - 1.0);
 
-    /* Write output if relevant.
-       The while cycle is here because it may happen that some
-       outputs are requested when there are very few collapsed
-       particles, and if no particle collapses between two catalogs
-       one catalog may not be written; better to have an empty
-       catalog, or two identical ones */
-    while (this_z == nstep - 1 || frag[iz].Fmax < outputs.F[iout])
+    /* Write output if relevant -- but NOT here any more.
+       The write is collective across ranks (MPI_Barrier, write_catalog,
+       compute_mf, write_histories), and the catalog of output i must contain
+       the halos of ALL the sub-boxes of the rank.  The sub-boxes are walked
+       one after the other, so at this point the others have not reached this
+       redshift yet: writing here would write output i from sub-box 0 before
+       sub-box 1 has started.  So this block only ADVANCES iout, records why
+       it is handing control back, and returns; the caller walks every
+       sub-box, then writes once what they all agree is due.  See
+       frag_write_due_outputs() in fragment.c.
+
+       The arithmetic below is a faithful copy of the while cycle that used to
+       be here, whose original comment is worth keeping: it was a cycle
+       because several outputs can be requested between two consecutive
+       collapse times, and an empty or duplicated catalog is better than a
+       missing one.  So:
+         - at the LAST particle iout advanced exactly ONCE, because the cycle
+           condition was unconditionally true there and the body ended with
+           `if (this_z == nstep - 1) break;`
+         - anywhere else, once per crossed output threshold.
+       The `iout < outputs.n` guard is new: the old condition would have read
+       outputs.F[outputs.n], one past the end, if it ever ran out of outputs
+       while still walking.  On the production path it cannot, because the
+       walk stops at the last particle. */
+    if (this_z == nstep - 1)
     {
-      cputmp = MPI_Wtime();
-
-      if (!ThisTask)
-        printf("[%s] Writing output at z=%f\n", fdate(),
-               outputs.z[iout]);
-
-      fflush(stdout);
-      MPI_Barrier(MPI_COMM_WORLD);
-
-      /* halo catalog */
-      if (write_catalog(iout))
-        return 1;
-
-#ifdef FRAG_INSTRUMENT
-      /* LOCALITY Metric G: scan final halos at this output redshift. The group
-         state here corresponds exactly to outputs.F[iout] (same F used by
-         write_catalog), so q2x() places members at the correct Eulerian
-         positions. Read-only: never mutates groups/frag/linking_list. */
-      fragi_scan_final_halos(iout, outputs.F[iout]);
-#endif
-
-      /* halo mass function */
-      if (compute_mf(iout))
-        return 1;
-
-      /* merger histories, only at the last redshift */
-      if (iout == outputs.n - 1)
-      {
-        if (write_histories())
-          return 1;
-      }
-
-      cputime.io += MPI_Wtime() - cputmp;
-
-      /* if we are at the end, just break out of the while cycle */
       iout++;
-      if (this_z == nstep - 1)
-        break;
+      pause_reason |= BG_PAUSE_OUTPUT | BG_PAUSE_DONE;
+      /* The walk is over.  The original code left last_z untouched here
+         (it is assigned only at the pause below), which is precisely why a
+         sub-box that exhausts BEFORE the last segment has no reference
+         behaviour to reproduce: the next call would re-walk from a stale
+         cursor.  Setting it to nstep makes a stray re-entry a no-op, and
+         fragment.c refuses the configuration instead of pretending it works. */
+      last_z = nstep;
+    }
+    else
+    {
+      while (iout < outputs.n && frag[iz].Fmax < outputs.F[iout])
+      {
+        iout++;
+        pause_reason |= BG_PAUSE_OUTPUT;
+      }
+      if (frag[iz].Fmax < zstop + 1.0)
+        pause_reason |= BG_PAUSE_SEGMENT;
     }
 
-    if (this_z != nstep - 1 && frag[iz].Fmax < zstop + 1.0)
+    if (pause_reason & BG_PAUSE_DONE)
+    {
+#ifdef FRAG_INSTRUMENT
+      /* accumulate the wall time spent in this loop entry */
+      fragi_ctr.t_total_ns += fragi_now_ns() - fragi_t_loop_start;
+#endif
+      return 0;
+    }
+
+    if (pause_reason)
     {
 #ifdef SNAPSHOT
       /* Keep frag[].group_ID in sync with current group_ID before pausing.
@@ -1419,8 +1486,11 @@ through the PLC since last time */
       }
 #endif
 
-      if (!ThisTask)
-        printf("[%s] Pausing fragmentation process\n", fdate());
+      /* "Pausing fragmentation process" is printed by the caller, AFTER the
+         outputs that fell due here have been written.  That is where the
+         original printed it -- the write was above, inside this same loop --
+         and keeping the order is what makes the run log of a T=1 run
+         comparable line by line with a pre-step-2 one. */
       last_z = this_z + 1;
 #ifdef FRAG_INSTRUMENT
       /* accumulate the wall time spent in this (paused) loop entry */
@@ -1434,12 +1504,93 @@ through the PLC since last time */
      ************************************************************************/
   }
 
-  /* Counters */
-  for (ig1 = FILAMENT + 1; ig1 <= ngroups; ig1++)
-    if (groups[ig1].point >= 0 && groups[ig1].good)
-      counters[14]++;
+  /* The walk ended without passing through the last particle.  That can only
+     happen when there is nothing to walk -- an empty sub-box (nstep == 0), or
+     a stray re-entry with the cursor already at the end.  Report DONE so the
+     caller stops calling this sub-box.
 
-  MPI_Reduce(counters, all_counters, NCOUNTERS, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+     NOTE: the tail of this function -- the event counters, their reduce across
+     the ranks, the final statistics and the teardown -- is now
+     build_groups_finalize(), which fragment.c calls AFTER the last output has
+     been written.  That is the order the original had, because the last write
+     happened INSIDE the loop above, at this_z == nstep - 1, so the statistics
+     came after it. */
+  pause_reason |= BG_PAUSE_DONE;
+  last_z = nstep;
+#ifdef FRAG_INSTRUMENT
+  fragi_ctr.t_total_ns += fragi_now_ns() - fragi_t_loop_start;
+#endif
+
+  /* Bye! */
+
+  return 0;
+}
+
+/* end of build_groups(): the per-sub-box state aliases must not leak into the
+   rest of the file (quick_build_groups has its own local nstep/nstep_p). */
+#undef iout
+#undef nstep
+#undef nstep_p
+#undef last_z
+#undef counters
+#undef started
+#undef pause_reason
+#ifdef PLC
+#undef plc_started
+#undef last_check_done
+#undef NextF_PLC
+#undef DeltaF_PLC
+#undef plc_span_start
+#endif
+
+/* ---------------------------------------------------------------------------
+   build_groups_finalize() -- the tail of build_groups(), as a function of its
+   own since step 2.  Three reasons, in order of weight:
+
+     1. it must run AFTER the last output has been written, and the write now
+        lives in the caller.  Not cosmetic: under FRAG_INSTRUMENT the write
+        scans the footprint buffer (fragi_scan_final_halos) that the teardown
+        below frees, and FRAG_INSTRUMENT is on in the default build;
+     2. the MPI_Reduce is collective.  While it sat inside build_groups it
+        fired when a sub-box exhausted its walk -- T times per rank, at points
+        the ranks have no reason to agree on.  Here it fires once per rank, on
+        the sum over the arenas, which is the value R*T pure-MPI ranks report;
+     3. the statistics describe the rank, not a sub-box.  Printed per sub-box
+        they would say T different things, none of them the total.
+
+   Called once per rank, after the final write; it walks the arenas itself.
+   The order of the visible effects is the original one: counters, reduce,
+   statistics, then the per-sub-box teardown, then the rank-level teardown.
+   --------------------------------------------------------------------------- */
+int build_groups_finalize(void)
+{
+  unsigned long long my_counters[NCOUNTERS], all_counters[NCOUNTERS];
+  int iz;
+
+  for (int i1 = 0; i1 < NCOUNTERS; i1++)
+    my_counters[i1] = 0;
+
+  for (int isub = 0; isub < FRAG_NSUB; isub++)
+  {
+    bg_state_data *S;
+    int ig1;
+
+    FRAG_BIND(isub);
+    S = BG_STATE();
+
+    /* Counters.  counters[14] is the number of good halos, counted here and
+       not in the loop because a halo can turn good at any accretion. */
+    for (ig1 = FILAMENT + 1; ig1 <= ngroups; ig1++)
+      if (groups[ig1].point >= 0 && groups[ig1].good)
+        S->counters[14]++;
+
+    for (int i1 = 0; i1 < NCOUNTERS; i1++)
+      my_counters[i1] += S->counters[i1];
+
+    FRAG_SAVE(isub);
+  }
+
+  MPI_Reduce(my_counters, all_counters, NCOUNTERS, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
 
   /* statistics */
   if (!ThisTask)
@@ -1464,76 +1615,94 @@ through the PLC since last time */
     printf("\n");
   }
 
-#ifdef MASS_MAPS_MATCH_DIAG
-  /* Final diagnostic: zacc vs group_ID consistency at end of fragmentation */
+  /* The rest of the teardown is per sub-box. */
+  for (int isub = 0; isub < FRAG_NSUB; isub++)
   {
-    unsigned long long loc_tot = (unsigned long long)subbox.Nstored;
-    unsigned long long loc_zacc = 0ULL;
-    unsigned long long loc_in_halo = 0ULL;
-    unsigned long long loc_zacc_and_halo = 0ULL;
-    unsigned long long loc_zacc_no_group = 0ULL;
-    unsigned long long loc_zacc_bad_group = 0ULL;
-    unsigned long long loc_zacc_lowmass = 0ULL;
+    FRAG_BIND(isub);
+    (void)iz;
 
-    for (iz = 0; iz < subbox.Nstored; iz++)
+#ifdef MASS_MAPS_MATCH_DIAG
+    /* Final diagnostic: zacc vs group_ID consistency at end of fragmentation */
     {
-      int g = group_ID[iz];
-      int in_halo = (g > FILAMENT && g <= ngroups && groups[g].point >= 0);
-      int has_zacc = (frag[iz].zacc > (PRODFLOAT)-0.5);
-      int good = (in_halo && groups[g].good);
-      int massive = (good && groups[g].Mass >= params.MinHaloMass);
+      unsigned long long loc_tot = (unsigned long long)subbox.Nstored;
+      unsigned long long loc_zacc = 0ULL;
+      unsigned long long loc_in_halo = 0ULL;
+      unsigned long long loc_zacc_and_halo = 0ULL;
+      unsigned long long loc_zacc_no_group = 0ULL;
+      unsigned long long loc_zacc_bad_group = 0ULL;
+      unsigned long long loc_zacc_lowmass = 0ULL;
 
-      if (in_halo)
-        loc_in_halo++;
-      if (has_zacc)
-        loc_zacc++;
-      if (has_zacc && in_halo)
-        loc_zacc_and_halo++;
-      if (has_zacc && !in_halo)
-        loc_zacc_no_group++;
-      if (has_zacc && in_halo && !good)
-        loc_zacc_bad_group++;
-      if (has_zacc && in_halo && !massive)
-        loc_zacc_lowmass++;
+      for (iz = 0; iz < subbox.Nstored; iz++)
+      {
+        int g = group_ID[iz];
+        int in_halo = (g > FILAMENT && g <= ngroups && groups[g].point >= 0);
+        int has_zacc = (frag[iz].zacc > (PRODFLOAT)-0.5);
+        int good = (in_halo && groups[g].good);
+        int massive = (good && groups[g].Mass >= params.MinHaloMass);
+
+        if (in_halo)
+          loc_in_halo++;
+        if (has_zacc)
+          loc_zacc++;
+        if (has_zacc && in_halo)
+          loc_zacc_and_halo++;
+        if (has_zacc && !in_halo)
+          loc_zacc_no_group++;
+        if (has_zacc && in_halo && !good)
+          loc_zacc_bad_group++;
+        if (has_zacc && in_halo && !massive)
+          loc_zacc_lowmass++;
+      }
+
+      unsigned long long gl_tot = 0ULL, gl_zacc = 0ULL, gl_in_halo = 0ULL;
+      unsigned long long gl_zacc_and_halo = 0ULL, gl_zacc_no_group = 0ULL;
+      unsigned long long gl_zacc_bad_group = 0ULL, gl_zacc_lowmass = 0ULL;
+
+      MPI_Reduce(&loc_tot, &gl_tot, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+      MPI_Reduce(&loc_zacc, &gl_zacc, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+      MPI_Reduce(&loc_in_halo, &gl_in_halo, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+      MPI_Reduce(&loc_zacc_and_halo, &gl_zacc_and_halo, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+      MPI_Reduce(&loc_zacc_no_group, &gl_zacc_no_group, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+      MPI_Reduce(&loc_zacc_bad_group, &gl_zacc_bad_group, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+      MPI_Reduce(&loc_zacc_lowmass, &gl_zacc_lowmass, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+
+      if (!ThisTask && gl_tot > 0ULL)
+      {
+        double f_in_halo = (double)gl_in_halo / (double)gl_tot;
+        double f_zacc = (double)gl_zacc / (double)gl_tot;
+        double f_zacc_and_halo = (double)gl_zacc_and_halo / (double)gl_tot;
+        double f_zacc_no_group = (double)gl_zacc_no_group / (double)gl_tot;
+        double f_zacc_bad_group = (double)gl_zacc_bad_group / (double)gl_tot;
+        double f_zacc_lowmass = (double)gl_zacc_lowmass / (double)gl_tot;
+        printf("[%s] FRAG_DIAG(final): frac(in_halo)=%.3f frac(zacc_set)=%.3f frac(zacc&halo)=%.3f frac(zacc_no_groupID)=%.3f frac(zacc_bad_group)=%.3f frac(zacc_lowmass)=%.3f\n",
+               fdate(),
+               f_in_halo, f_zacc, f_zacc_and_halo,
+               f_zacc_no_group, f_zacc_bad_group, f_zacc_lowmass);
+      }
     }
-
-    unsigned long long gl_tot = 0ULL, gl_zacc = 0ULL, gl_in_halo = 0ULL;
-    unsigned long long gl_zacc_and_halo = 0ULL, gl_zacc_no_group = 0ULL;
-    unsigned long long gl_zacc_bad_group = 0ULL, gl_zacc_lowmass = 0ULL;
-
-    MPI_Reduce(&loc_tot, &gl_tot, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&loc_zacc, &gl_zacc, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&loc_in_halo, &gl_in_halo, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&loc_zacc_and_halo, &gl_zacc_and_halo, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&loc_zacc_no_group, &gl_zacc_no_group, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&loc_zacc_bad_group, &gl_zacc_bad_group, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&loc_zacc_lowmass, &gl_zacc_lowmass, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-
-    if (!ThisTask && gl_tot > 0ULL)
-    {
-      double f_in_halo = (double)gl_in_halo / (double)gl_tot;
-      double f_zacc = (double)gl_zacc / (double)gl_tot;
-      double f_zacc_and_halo = (double)gl_zacc_and_halo / (double)gl_tot;
-      double f_zacc_no_group = (double)gl_zacc_no_group / (double)gl_tot;
-      double f_zacc_bad_group = (double)gl_zacc_bad_group / (double)gl_tot;
-      double f_zacc_lowmass = (double)gl_zacc_lowmass / (double)gl_tot;
-      printf("[%s] FRAG_DIAG(final): frac(in_halo)=%.3f frac(zacc_set)=%.3f frac(zacc&halo)=%.3f frac(zacc_no_groupID)=%.3f frac(zacc_bad_group)=%.3f frac(zacc_lowmass)=%.3f\n",
-             fdate(),
-             f_in_halo, f_zacc, f_zacc_and_halo,
-             f_zacc_no_group, f_zacc_bad_group, f_zacc_lowmass);
-    }
-  }
 #endif
 
 #ifdef SNAPSHOT
-  /* Saving group_ID in the frag structure for the snapshot.
-     As above, we store the internal group index so that products[].group_ID
-     represents halo membership consistently (group_ID>FILAMENT). */
-  groups[0].name = 0;
-  groups[FILAMENT].name = FILAMENT;
-  for (iz = 0; iz < subbox.Nstored; iz++)
-    frag[iz].group_ID = group_ID[iz];
+    /* Saving group_ID in the frag structure for the snapshot.
+       As above, we store the internal group index so that products[].group_ID
+       represents halo membership consistently (group_ID>FILAMENT). */
+    groups[0].name = 0;
+    groups[FILAMENT].name = FILAMENT;
+    for (iz = 0; iz < subbox.Nstored; iz++)
+      frag[iz].group_ID = group_ID[iz];
 #endif
+
+
+
+#ifdef FRAG_PRECOMPUTE_WEIGHTS
+    /* This segment is fully processed (this point is NOT reached on a PLC
+       pause/resume, where we return earlier and keep the cache live); release
+       the weight cache.  The next segment rebuilds it. */
+    frag_precompute_weights_free();
+#endif
+
+    FRAG_SAVE(isub);
+  }
 
 #ifdef PLC
 
@@ -1543,21 +1712,11 @@ through the PLC since last time */
 #endif
 
 #ifdef FRAG_INSTRUMENT
-  /* final loop entry completed: accumulate its time, write the report and
-     release the footprint buffer */
-  fragi_ctr.t_total_ns += fragi_now_ns() - fragi_t_loop_start;
+  /* the loop time was accumulated by build_groups on its way out; here the
+     report is written and the footprint buffer released */
   fragi_report();
   fragi_free();
 #endif
-
-#ifdef FRAG_PRECOMPUTE_WEIGHTS
-  /* This segment is fully processed (this point is NOT reached on a PLC
-     pause/resume, where we return earlier and keep the cache live); release
-     the weight cache.  The next segment rebuilds it. */
-  frag_precompute_weights_free();
-#endif
-
-  /* Bye! */
 
   return 0;
 }

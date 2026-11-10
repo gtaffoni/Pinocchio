@@ -180,8 +180,10 @@ def discover_run(rundir):
             "MinHaloMass": int(run_meta["MinHaloMass"]),
             "np_mpi": int(run_meta["np"]),
             "PLC": bool(run_meta.get("PLC", False)),
+            "PLC_source": "manifest",
             "CatalogInAscii": bool(run_meta.get("CatalogInAscii", False)),
             "NumFiles": int(run_meta.get("NumFiles", 1)),
+            "FragThreads": int(run_meta.get("FragThreads", 1)),
             "has_manifest": True,
             "manifest": manifest,
             "parfile": None,
@@ -211,6 +213,7 @@ def discover_run(rundir):
     boxsize   = float(params["BoxSize"])
     minhalo   = int(params.get("MinHaloMass", 10))
     numfiles  = int(params.get("NumFiles", 1))
+    fragthr   = int(params.get("FragThreads", 1))
     plc       = ("StartingzForPLC" in params)
     ascii_cat = ("CatalogInAscii" in params)
 
@@ -222,6 +225,7 @@ def discover_run(rundir):
 
     # Try to detect np_mpi from a log file or default to unknown (-1)
     np_mpi = _detect_np_from_logs(rundir)
+    plc, plc_source = _detect_plc_from_logs(rundir, plc)
 
     return {
         "rundir": rundir,
@@ -233,12 +237,43 @@ def discover_run(rundir):
         "MinHaloMass": minhalo,
         "np_mpi": np_mpi,
         "PLC": plc,
+        "PLC_source": plc_source,
         "CatalogInAscii": ascii_cat,
         "NumFiles": numfiles,
+        "FragThreads": fragthr,
         "has_manifest": False,
         "manifest": None,
         "parfile": parfile,
     }
+
+
+# PLC is a compile-time flag, but the parameter file carries the PLC keys
+# whether or not the binary was built with -DPLC.  Inferring PLC from the
+# parameter file therefore makes the validator demand plc.out and nz.out from a
+# run that could not possibly have written them -- which is exactly the
+# configuration the FRAG_OMP acceptance test uses.  The run itself says what it
+# did, so read that instead.  The fallback stays the parameter file: if the log
+# is missing, the validator keeps expecting the PLC output and fails loudly when
+# it is absent, so a genuinely missing PLC file is never explained away.
+_PLC_OFF_MARKER = "PLC flag at compilation was not set"
+
+
+def _detect_plc_from_logs(rundir, default):
+    """Return (plc_active, source) reading the run log when one is available."""
+    for name in ("run.log", "stdout.log", "pinocchio.log"):
+        path = os.path.join(rundir, name)
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, errors='replace') as f:
+                text = f.read()
+        except OSError:
+            continue
+        if _PLC_OFF_MARKER in text:
+            return False, f"{name} (built without -DPLC)"
+        if "Performing PLC construction" in text:
+            return True, f"{name} (built with -DPLC)"
+    return default, "parameter file"
 
 
 def _detect_np_from_logs(rundir):
@@ -262,6 +297,26 @@ def _catalog_path(run, z, suffix=None):
     return base
 
 
+def _split_files(base, numfiles):
+    """Every file a catalog-like product is split into.
+
+    With NumFiles > 1 the code appends '.<f>' to the name, one file per f;
+    with NumFiles == 1 there is a single unsuffixed file.  The suffixed form is
+    accepted for NumFiles == 1 as well, because a run directory produced by an
+    older version may carry it.
+    """
+    n = max(1, int(numfiles))
+    if n > 1:
+        return [f"{base}.{f}" for f in range(n)]
+    if not os.path.exists(base) and os.path.exists(base + ".0"):
+        return [base + ".0"]
+    return [base]
+
+
+def _catalog_files(run, z):
+    return _split_files(_catalog_path(run, z), run.get('NumFiles', 1))
+
+
 def _mf_path(run, z):
     tag = _z_to_tag(z)
     return os.path.join(run['rundir'],
@@ -271,6 +326,10 @@ def _mf_path(run, z):
 def _histories_path(run):
     return os.path.join(run['rundir'],
                         f"pinocchio.{run['RunFlag']}.histories.out")
+
+
+def _histories_files(run):
+    return _split_files(_histories_path(run), run.get('NumFiles', 1))
 
 
 def _plc_path(run):
@@ -399,24 +458,387 @@ def check_compatibility(ref, cand):
         problems.append(
             f"Setup mismatch [OutputList]: reference={ref_z}, candidate={cand_z}"
         )
-    # np_mpi — only enforce if both are known
-    rnp = ref['np_mpi']
-    cnp = cand['np_mpi']
-    if rnp > 0 and cnp > 0 and rnp != cnp:
+    # np_mpi — only enforce if both are known.
+    #
+    # What has to match is not the number of MPI tasks but the number of
+    # VIRTUAL tasks, np_mpi * FragThreads: the fragmentation is decomposed into
+    # that many sub-boxes in one go, and rank r owns the FragThreads sub-boxes
+    # with global index [r*T, (r+1)*T).  R ranks x T sub-boxes and (R*T) ranks x
+    # 1 sub-box are therefore the SAME decomposition of the box and are required
+    # to produce identical catalogs -- that equivalence is the whole point of
+    # FRAG_OMP, and refusing to compare the two would make it untestable.
+    # Differing np with equal virtual count is accepted and reported; differing
+    # virtual count is a genuine setup mismatch.
+    rnp, cnp = ref['np_mpi'], cand['np_mpi']
+    rt = ref.get('FragThreads', 1)
+    ct = cand.get('FragThreads', 1)
+    if rnp > 0 and cnp > 0:
+        rvirt, cvirt = rnp * rt, cnp * ct
+        if rvirt != cvirt:
+            problems.append(
+                f"Setup mismatch [virtual tasks]: reference={rnp}x{rt}={rvirt}, "
+                f"candidate={cnp}x{ct}={cvirt}. The two runs decompose the box "
+                f"into a different number of sub-boxes (B.0.5)."
+            )
+    elif rt != ct:
+        # np unknown on at least one side: cannot verify the virtual count.
         problems.append(
-            f"Setup mismatch [np_mpi]: reference={rnp}, candidate={cnp}. "
-            f"Run with the same number of MPI tasks (B.0.5)."
+            f"Cannot verify the decomposition: FragThreads differs "
+            f"(reference={rt}, candidate={ct}) and np_mpi is unknown "
+            f"(reference={rnp}, candidate={cnp}). Write np_mpi.txt in both run "
+            f"directories so that np_mpi*FragThreads can be compared (B.0.5)."
         )
 
     return problems
 
 
 # ===========================================================================
+# SECTION 2b: M1 — structural check of the binary catalog
+# ===========================================================================
+#
+# THE CONTRACT (this is the specification step 3 of the FRAG_OMP plan must
+# satisfy, and what the check below enforces).
+#
+# write_catalog() writes the binary catalog as a header followed by one block
+# per contributing task (write_halos.c:371-393):
+#
+#     [ 2*sizeof(int) ] NTasksPerFile, sizeof(catalog_data) [ 2*sizeof(int) ]
+#     [ sizeof(int)   ] ngood                               [ sizeof(int)   ]
+#     [ ngood*size    ] ngood records                       [ ngood*size    ]
+#     ... one (ngood, records) pair per task, NTasksPerFile of them ...
+#
+# with Fortran-style record markers around every record, and the data record
+# ABSENT when ngood == 0.  Today NTasksPerFile = NTasks/NumFiles, the file index
+# is ThisTask/NTasksPerFile and the collector is ThisFile*NTasksPerFile
+# (write_halos.c:255-257) -- all in units of MPI ranks.
+#
+# Under FRAG_OMP a rank owns T sub-boxes, each of which is a virtual task that
+# produces its own halos.  For the catalog to stay byte-identical to the run
+# with R*T ranks:
+#
+#   1. NTasksPerFile must be written as (NTasks*FragThreads)/NumFiles, i.e. the
+#      count of VIRTUAL tasks per file, not of MPI ranks.
+#   2. The per-task blocks must be emitted in GLOBAL sub-box order r*T+t, so
+#      rank r contributes T consecutive blocks.
+#   3. The ThisFile/collector mapping must be computed in virtual space: the
+#      file that owns virtual task v is v/NTasksPerFile, and a rank whose
+#      sub-boxes straddle two files must send each block to the right collector.
+#      (With NumFiles==1 this is trivial; it is NOT trivial in general and is
+#      the part most likely to be got wrong.)
+#
+# The structural check turns a violation of any of these into a legible
+# diagnosis -- "header says 2, expected 4", "block 3: 412 vs 410" -- instead of
+# an opaque SHA mismatch.
+
+def _read_catalog_blocks(path):
+    """Parse the per-task block structure of a BINARY catalog.
+
+    Returns a dict:
+      {"ntasks_in_header": int, "recsize": int, "blocks": [ngood, ...],
+       "total": int, "trailing": int}
+    or {"error": str} if the file does not parse as a binary catalog.
+
+    The record markers are walked rather than trusted against a hard-coded
+    sizeof(catalog_data): the struct size depends on LONGIDS, LIGHT_OUTPUT and
+    DOUBLE_PRECISION_PRODUCTS, and the header hands it to us anyway.
+    """
+    try:
+        raw = open(path, 'rb').read()
+    except OSError as e:
+        return {"error": f"cannot read {path}: {e}"}
+
+    i4 = np.dtype(np.int32)
+    off = 0
+    n = len(raw)
+
+    def _i32(o):
+        return int(np.frombuffer(raw, dtype=i4, count=1, offset=o)[0])
+
+    def _record(o):
+        """Read one Fortran record at offset o; returns (payload_off, len, next)."""
+        if o + 4 > n:
+            raise ValueError(f"truncated at offset {o}")
+        ln = _i32(o)
+        if ln < 0 or o + 8 + ln > n:
+            raise ValueError(f"implausible record length {ln} at offset {o}")
+        tail = _i32(o + 4 + ln)
+        if tail != ln:
+            raise ValueError(f"record markers disagree at offset {o}: "
+                             f"{ln} != {tail}")
+        return o + 4, ln, o + 8 + ln
+
+    try:
+        # header record: NTasksPerFile, sizeof(catalog_data)
+        po, ln, off = _record(off)
+        if ln != 8:
+            return {"error": f"header record is {ln} bytes, expected 8"}
+        ntasks  = _i32(po)
+        recsize = _i32(po + 4)
+        if recsize <= 0:
+            return {"error": f"implausible record size {recsize} in header"}
+
+        blocks = []
+        while off < n and len(blocks) < ntasks:
+            # count record
+            po, ln, off = _record(off)
+            if ln != 4:
+                return {"error": f"count record is {ln} bytes, expected 4, "
+                                 f"at block {len(blocks)}"}
+            ngood = _i32(po)
+            if ngood < 0:
+                return {"error": f"negative ngood {ngood} at block {len(blocks)}"}
+            # data record, ABSENT when ngood == 0
+            if ngood:
+                po, ln, off = _record(off)
+                if ln != ngood * recsize:
+                    return {"error": f"block {len(blocks)}: data record is {ln} "
+                                     f"bytes, expected {ngood}*{recsize}="
+                                     f"{ngood * recsize}"}
+            blocks.append(ngood)
+    except ValueError as e:
+        return {"error": str(e)}
+
+    return {"ntasks_in_header": ntasks, "recsize": recsize, "blocks": blocks,
+            "total": int(sum(blocks)), "trailing": n - off}
+
+
+def compare_catalog_structure(ref, cand, z):
+    """M1: compare the per-virtual-task block structure of two catalogs.
+
+    Returns (ok, detail).  ASCII catalogs have no block structure and no task
+    count, so the check reports SKIP for them.
+    """
+    detail = []
+    label = f"catalog z={z}"
+
+    if ref.get('CatalogInAscii') or cand.get('CatalogInAscii'):
+        return True, [f"  SKIP {label} structure: ASCII catalog has no task blocks"]
+
+    rfiles, cfiles = _catalog_files(ref, z), _catalog_files(cand, z)
+    if len(rfiles) != len(cfiles):
+        return False, [f"  DIFF {label} structure: the catalog is split into "
+                       f"{len(rfiles)} file(s) in the reference and "
+                       f"{len(cfiles)} in the candidate (NumFiles differs)"]
+
+    ok = True
+
+    for ifile, (rpath, cpath) in enumerate(zip(rfiles, cfiles)):
+        # With NumFiles > 1 each file carries its own header and its own blocks,
+        # so the whole check runs once per file.
+        flab = label if len(rfiles) == 1 else f"{label} file {ifile}"
+
+        if not (os.path.exists(rpath) and os.path.exists(cpath)):
+            detail.append(f"  SKIP {flab} structure: file missing")
+            continue
+
+        r = _read_catalog_blocks(rpath)
+        c = _read_catalog_blocks(cpath)
+        if "error" in r or "error" in c:
+            for who, d in (("ref", r), ("cand", c)):
+                if "error" in d:
+                    detail.append(f"  DIFF {flab} structure [{who}]: {d['error']}")
+            ok = False
+            continue
+
+        file_ok = True
+
+        # expected virtual-task count per file, when np is known on that side
+        for who, run, d in (("ref", ref, r), ("cand", cand, c)):
+            if run['np_mpi'] > 0:
+                expect = run['np_mpi'] * run.get('FragThreads', 1) // max(1, run['NumFiles'])
+                if d['ntasks_in_header'] != expect:
+                    detail.append(
+                        f"  DIFF {flab} structure [{who}]: header says "
+                        f"{d['ntasks_in_header']} task(s) per file, expected "
+                        f"{run['np_mpi']}*{run.get('FragThreads', 1)}/"
+                        f"{run['NumFiles']} = {expect} (M1: the count must be of "
+                        f"VIRTUAL tasks)")
+                    file_ok = False
+
+        if r['ntasks_in_header'] != c['ntasks_in_header']:
+            detail.append(f"  DIFF {flab} structure: NTasksPerFile "
+                          f"ref={r['ntasks_in_header']} cand={c['ntasks_in_header']}")
+            file_ok = False
+        if r['recsize'] != c['recsize']:
+            detail.append(f"  DIFF {flab} structure: sizeof(catalog_data) "
+                          f"ref={r['recsize']} cand={c['recsize']} "
+                          f"(different compile-time options?)")
+            file_ok = False
+        if len(r['blocks']) != len(c['blocks']):
+            detail.append(f"  DIFF {flab} structure: number of blocks "
+                          f"ref={len(r['blocks'])} cand={len(c['blocks'])}")
+            file_ok = False
+        else:
+            bad = [(i, a, b) for i, (a, b) in enumerate(zip(r['blocks'], c['blocks']))
+                   if a != b]
+            if bad:
+                file_ok = False
+                detail.append(f"  DIFF {flab} structure: {len(bad)} block(s) differ "
+                              f"in halo count (totals ref={r['total']} "
+                              f"cand={c['total']})")
+                for i, a, b in bad[:8]:
+                    detail.append(f"         block {i}: ref={a} cand={b}")
+                if len(bad) > 8:
+                    detail.append(f"         ... {len(bad) - 8} more")
+        for who, d in (("ref", r), ("cand", c)):
+            if d['trailing']:
+                detail.append(f"  DIFF {flab} structure [{who}]: {d['trailing']} "
+                              f"trailing byte(s) after the last block")
+                file_ok = False
+
+        if file_ok:
+            detail.append(f"  OK   {flab} structure: {len(r['blocks'])} block(s), "
+                          f"{r['total']} halos, record {r['recsize']} B")
+        else:
+            ok = False
+
+    return ok, detail
+
+
+# ===========================================================================
 # SECTION 3: Level 0 — byte-exact comparison
 # ===========================================================================
 
+# M2 --- mf.out cannot be required to be byte-identical across decompositions.
+#
+# compute_mf() builds two histograms per output (write_halos.c:53-67):
+#   mf.ninbin_local[]    int     -> MPI_Reduce(MPI_INT,    MPI_SUM)
+#   mf.massinbin_local[] double  -> MPI_Reduce(MPI_DOUBLE, MPI_SUM)
+#
+# Integer summation is exact whatever the association order, so ninbin[] is the
+# same however the box is decomposed.  The double sum is NOT: summing T arenas
+# locally and then reducing over R ranks associates the additions differently
+# from a reduction over R*T ranks, so massinbin[] may differ in the last bits.
+#
+# Tracing that through the seven written columns (write_halos.c:140-169):
+#
+#   col 1  mx*hfactor        massinbin[i]/ninbin[i]   -> TOLERANT
+#                            (exact when ninbin<=1: mx falls back to the bin
+#                             centre m, which has no sum in it)
+#   col 2  a /hfactor4       ninbin[i] only           -> EXACT
+#   col 3  a1/hfactor4       ninbin[i] only           -> EXACT
+#   col 4  a2/hfactor4       ninbin[i] only           -> EXACT
+#   col 5  ninbin[i]         integer                  -> EXACT
+#   col 6  a3/hfactor4       AnalyticMassFunction(mx) -> TOLERANT
+#   col 7  ni               1.686/sigma, via mx       -> TOLERANT
+#
+# So the halo counts per bin and the number density derived from them -- the
+# physically meaningful content -- stay exact, and only the three quantities
+# that pass through the double sum are allowed to move.  This is a far sharper
+# criterion than exempting the whole file, and it is why the validator does not
+# need to recompute the mass function from the catalog.
+#
+# The tolerance is NOT expressed in ULP.  The columns are printed as %15.8g, so
+# two doubles one ULP apart print identically in almost every case; when they do
+# not, they differ in the 8th significant digit, which is a relative difference
+# of order 1e-8 -- some 1e8 ULPs of the parsed double.  ULP is the wrong unit in
+# both directions here.  The criterion is a relative difference of a few units
+# in the last printed digit.
+
+MF_EXACT_COLS     = (2, 3, 4, 5)   # 1-based, as documented in the file header
+MF_TOLERANT_COLS  = (1, 6, 7)
+MF_DEFAULT_RELTOL = 1e-7           # a few units in the 8th significant digit
+
+
+def _mf_rows(path):
+    """Return (header_lines, [[field strings], ...]) for an mf.out file."""
+    head, rows = [], []
+    with open(path) as f:
+        for line in f:
+            if line.lstrip().startswith('#'):
+                head.append(line.rstrip('\n'))
+                continue
+            parts = line.split()
+            if parts:
+                rows.append(parts)
+    return head, rows
+
+
+def compare_mf(rpath, cpath, label, reltol=MF_DEFAULT_RELTOL):
+    """M2: column-aware comparison of two mf.out files.
+
+    Columns 2-5 must be string-identical; columns 1, 6 and 7 may differ by a
+    relative amount up to reltol.  Returns (ok, detail).
+    """
+    detail = []
+    if not (os.path.exists(rpath) and os.path.exists(cpath)):
+        return True, [f"  SKIP {label}: file missing"]
+
+    if _sha256(rpath) == _sha256(cpath):
+        return True, [f"  OK   {label}  (byte-identical)"]
+
+    rhead, rrows = _mf_rows(rpath)
+    chead, crows = _mf_rows(cpath)
+
+    if rhead != chead:
+        detail.append(f"  DIFF {label}: header comment lines differ")
+        return False, detail
+    if len(rrows) != len(crows):
+        detail.append(f"  DIFF {label}: {len(rrows)} vs {len(crows)} mass bins")
+        return False, detail
+
+    ncol = len(rrows[0]) if rrows else 0
+    exact_bad, tol_bad, worst = {}, {}, 0.0
+    ok = True
+
+    for irow, (rr, cr) in enumerate(zip(rrows, crows)):
+        if len(rr) != len(cr):
+            detail.append(f"  DIFF {label}: bin {irow} has "
+                          f"{len(rr)} vs {len(cr)} columns")
+            return False, detail
+        for col1 in range(1, len(rr) + 1):
+            a, b = rr[col1 - 1], cr[col1 - 1]
+            if a == b:
+                continue
+            if col1 in MF_EXACT_COLS:
+                exact_bad.setdefault(col1, []).append((irow, a, b))
+                ok = False
+                continue
+            # tolerant column: compare as numbers
+            try:
+                fa, fb = float(a), float(b)
+            except ValueError:
+                tol_bad.setdefault(col1, []).append((irow, a, b))
+                ok = False
+                continue
+            scale = max(abs(fa), abs(fb))
+            rel = 0.0 if scale == 0.0 else abs(fa - fb) / scale
+            worst = max(worst, rel)
+            if rel > reltol:
+                tol_bad.setdefault(col1, []).append((irow, a, b))
+                ok = False
+
+    if exact_bad:
+        for col1 in sorted(exact_bad):
+            rows = exact_bad[col1]
+            detail.append(f"  DIFF {label}: column {col1} must be EXACT "
+                          f"(it depends only on the integer histogram) but "
+                          f"{len(rows)} bin(s) differ")
+            for irow, a, b in rows[:4]:
+                detail.append(f"         bin {irow}: ref={a} cand={b}")
+    if tol_bad:
+        for col1 in sorted(tol_bad):
+            rows = tol_bad[col1]
+            detail.append(f"  DIFF {label}: column {col1} exceeds the tolerance "
+                          f"{reltol:g} in {len(rows)} bin(s)")
+            for irow, a, b in rows[:4]:
+                detail.append(f"         bin {irow}: ref={a} cand={b}")
+    if ok:
+        detail.append(f"  OK   {label}  (columns {MF_EXACT_COLS} identical; "
+                      f"columns {MF_TOLERANT_COLS} differ by at most "
+                      f"{worst:.2e} <= {reltol:g} -- M2: the double sum in "
+                      f"massinbin[] associates differently across "
+                      f"decompositions, {ncol} columns checked)")
+    return ok, detail
+
+
 def compare_exact(ref, cand):
     """L0: SHA256 comparison of every expected output file.
+
+    mf.out is compared column by column instead (M2): the number density and
+    the per-bin halo counts must be identical, the three columns that pass
+    through the reduced double sum are allowed a relative tolerance.  The
+    binary catalog additionally gets a structural check (M1).
 
     Returns (ok: bool, detail: list of str).
     """
@@ -440,13 +862,61 @@ def compare_exact(ref, cand):
 
     for z in ref['outputs']:
         tag = _z_to_tag(z)
-        _compare_file(_catalog_path(ref, z), _catalog_path(cand, z), f"catalog z={z}")
-        _compare_file(_mf_path(ref, z), _mf_path(cand, z), f"mf.out  z={z}")
+        # With NumFiles > 1 the catalog is split into one file per collector.
+        rfiles, cfiles = _catalog_files(ref, z), _catalog_files(cand, z)
+        if len(rfiles) != len(cfiles):
+            detail.append(f"  DIFF catalog z={z}: split into {len(rfiles)} file(s) "
+                          f"in the reference and {len(cfiles)} in the candidate")
+            ok = False
+        for ifile, (rfile, cfile) in enumerate(zip(rfiles, cfiles)):
+            _compare_file(rfile, cfile,
+                          f"catalog z={z}" if len(rfiles) == 1
+                          else f"catalog z={z} file {ifile}")
+        # M1: if the bytes differ, say WHERE structurally
+        s_ok, s_detail = compare_catalog_structure(ref, cand, z)
+        detail.extend(s_detail)
+        if not s_ok:
+            ok = False
+        # M2: mf.out is not required to be byte-identical across decompositions
+        m_ok, m_detail = compare_mf(_mf_path(ref, z), _mf_path(cand, z),
+                                    f"mf.out  z={z}")
+        detail.extend(m_detail)
+        if not m_ok:
+            ok = False
 
-    _compare_file(_histories_path(ref), _histories_path(cand), "histories")
-    if ref['PLC']:
+    rh, ch = _histories_files(ref), _histories_files(cand)
+    if len(rh) != len(ch):
+        detail.append(f"  DIFF histories: split into {len(rh)} file(s) in the "
+                      f"reference and {len(ch)} in the candidate")
+        ok = False
+    for ifile, (rfile, cfile) in enumerate(zip(rh, ch)):
+        _compare_file(rfile, cfile,
+                      "histories" if len(rh) == 1 else f"histories file {ifile}")
+
+    if ref['PLC'] and cand['PLC']:
         _compare_file(_plc_path(ref), _plc_path(cand), "plc")
         _compare_file(_nz_path(ref), _nz_path(cand), "nz")
+    elif ref['PLC'] != cand['PLC']:
+        # One side was built without -DPLC.  This is a legitimate configuration
+        # (the FRAG_OMP acceptance test runs without the light-cone, whose
+        # per-sub-box state has not been migrated yet), but the comparison is
+        # then NOT a complete test of the production pipeline and must never
+        # read as one.
+        side = "candidate" if ref['PLC'] else "reference"
+        detail.append(f"  SKIP plc, nz: the {side} was built without -DPLC "
+                      f"(reference PLC={ref['PLC']} from {ref.get('PLC_source','?')}, "
+                      f"candidate PLC={cand['PLC']} from {cand.get('PLC_source','?')}) "
+                      f"-- the light-cone is NOT covered by this comparison")
+    else:
+        # NEITHER side has the light-cone.  The comparison is symmetric and
+        # every file that exists is compared, so it can legitimately pass -- but
+        # it still says nothing about the PLC, and a bare PASS would read as if
+        # it did.  The FRAG_OMP acceptance test runs in exactly this
+        # configuration, so the gap has to be on the face of the verdict.
+        detail.append(f"  SKIP plc, nz: neither side was built with -DPLC "
+                      f"(reference from {ref.get('PLC_source','?')}, candidate "
+                      f"from {cand.get('PLC_source','?')}) -- the light-cone is "
+                      f"NOT covered by this comparison")
 
     return ok, detail
 
@@ -734,7 +1204,9 @@ def catalog_metrics(cat_ref, cat_cand, box, grid, minhalo=10):
 def hmf_metrics(mf_ref_path, mf_cand_path):
     """B.3: mass function bin-by-bin comparison in Poisson sigma units.
 
-    mf.out columns: mass, n(m), upper_1sigma, lower_1sigma, N_halos_in_bin, n_analytic.
+    mf.out columns: mass, n(m), upper_1sigma, lower_1sigma, N_halos_in_bin,
+    n_analytic, nu.  Seven columns, not six -- the file's own header comments
+    document only the first six but write_halos.c:161-169 writes `ni` as well.
     sigma_i = (upper - lower) / 2  (from reference).
 
     Returns dict with max_r, sign_frac, per-bin residuals.
@@ -1207,6 +1679,9 @@ def make_golden(run, outdir, git_info=None):
             "PLC":            run['PLC'],
             "CatalogInAscii": run['CatalogInAscii'],
             "NumFiles":       run['NumFiles'],
+            # the decomposition is np * FragThreads sub-boxes, and both halves
+            # are needed to know what this golden is a reference FOR
+            "FragThreads":    run.get('FragThreads', 1),
         },
         "files": files_meta,
     }
@@ -1408,8 +1883,10 @@ def main():
     # and is allowed; all other checks still apply.
     compat_problems = check_compatibility(ref, cand)
     if args.calibrate:
-        # filter out np_mpi mismatch — calibration explicitly compares different np
-        compat_problems = [p for p in compat_problems if "np_mpi" not in p]
+        # calibration explicitly compares different decompositions (np=1 vs np=2)
+        # to measure the physical band, so a decomposition mismatch is expected
+        compat_problems = [p for p in compat_problems
+                           if "np_mpi" not in p and "[virtual tasks]" not in p]
     problems = (integrity_check(ref,  label="reference") +
                 integrity_check(cand, label="candidate") +
                 compat_problems)
@@ -1420,9 +1897,22 @@ def main():
         print(f"\nVerdict: BROKEN (exit {BROKEN})")
         sys.exit(BROKEN)
 
+    rt, ct = ref.get('FragThreads', 1), cand.get('FragThreads', 1)
     print(f"\n[B.0] Integrity OK — RunFlag='{ref['RunFlag']}' "
           f"Grid={ref['GridSize']} Box={ref['BoxSize']} "
           f"Seed={ref['RandomSeed']} np={ref['np_mpi']}")
+    if ref['PLC'] != cand['PLC']:
+        print(f"      PLC: reference={ref['PLC']} ({ref.get('PLC_source','?')}), "
+              f"candidate={cand['PLC']} ({cand.get('PLC_source','?')})")
+    if ref['np_mpi'] != cand['np_mpi'] or rt != ct:
+        print(f"      FRAG_OMP equivalence comparison: "
+              f"reference {ref['np_mpi']} rank(s) x {rt} sub-box(es) vs "
+              f"candidate {cand['np_mpi']} x {ct} "
+              f"-- same decomposition, catalogs must be identical")
+    if ref['np_mpi'] <= 0 or cand['np_mpi'] <= 0:
+        print(f"      WARNING: np_mpi unknown (reference={ref['np_mpi']}, "
+              f"candidate={cand['np_mpi']}); the decomposition could NOT be "
+              f"verified. Write np_mpi.txt in the run directories.")
 
     # --- Level 0: byte-exact ---
     if args.level == 'exact':
@@ -1430,8 +1920,14 @@ def main():
         ok, detail = compare_exact(ref, cand)
         for line in detail:
             print(line)
+        nskip = sum(1 for l in detail if l.lstrip().startswith("SKIP"))
         verdict_str = "PASS" if ok else "FAIL"
-        print(f"\nVerdict: {verdict_str} (exit {PASS if ok else FAIL})")
+        if ok and nskip:
+            print(f"\nVerdict: {verdict_str} with {nskip} SKIP "
+                  f"(exit {PASS}) -- the comparison was NOT complete, "
+                  f"see the SKIP lines above")
+        else:
+            print(f"\nVerdict: {verdict_str} (exit {PASS if ok else FAIL})")
         if args.report:
             with open(args.report, 'w') as f:
                 f.write("\n".join(detail))

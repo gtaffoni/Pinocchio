@@ -211,6 +211,15 @@ typedef union
 
 /* variables and type definitions */
 extern int ThisTask, NTasks;
+
+/* FRAG_OMP sub-box decomposition: see variables.c.  Shared across the
+   threads of a rank; only the per-sub-box descriptor (subbox) is private. */
+extern int NFragThreads;
+extern int frag_nbox[3];
+extern double frag_sizeG;
+extern unsigned int frag_Nalloc;
+/* fills the calling thread's subbox descriptor for global sub-box isub */
+void setup_subbox_geometry(int isub);
 /* pfft-related variables */
 /* extern int pfft_flags_c2r, pfft_flags_r2c; */
 extern MPI_Comm FFT_Comm;
@@ -351,6 +360,12 @@ extern int devID;  /* device's ID assigned to the MPI process */
 extern char *main_memory, *wheretoplace_mycat;
 
 extern product_data *products, *frag;
+#ifdef FRAG_OMP
+/* products stays shared: it is the rank-level output of fmax, read-only
+   during fragmentation.  frag is per-thread: it holds the thread's own
+   sub-box plus its own boundary layer. */
+#pragma omp threadprivate(frag)
+#endif
 
 extern unsigned int *cubes_ordering;
 
@@ -472,6 +487,7 @@ typedef struct
       OutputInH100, RandomSeed, MaxMem, NumFiles,
       BoxInH100, simpleLambda, AnalyticMassFunction, MinHaloMass, PLCProvideConeData, ExitIfExtraParticles,
       use_transposed_fft, FixedIC, PairedIC, use_gpu_direct,
+      FragThreads, /* FRAG_OMP: sub-boxes per MPI rank (1 = pure-MPI behaviour) */
       NumMassPlanes,         /* number of mass planes for MASS_MAPS feature (0 disables) */
       MassMapNSIDE;          /* HEALPix NSIDE for MASS_MAPS (0 disables) */
   double MassMapMasterMaxGB; /* Max GB of memory rank 0 may use for one HEALPix plane (counts array) */
@@ -495,6 +511,14 @@ typedef struct
 {
   unsigned int Npart, Ngood, Nstored, PredNpeaks, maplength;
   unsigned int Nalloc, Nneeded;
+  /* Results of count_peaks() for THIS sub-box.  They used to be locals of
+     fragment(), which is fine while a rank owns one sub-box; under FRAG_OMP
+     they must survive the switch to another sub-box and back, so they live
+     here and are saved/restored for free by bind/save_subbox_arena() via
+     A->sb.  NgoodPeaks is the number of PEAKS in the well-resolved region,
+     not to be confused with Ngood above, which is the number of PARTICLES
+     in it and is a purely geometric quantity set at initialization. */
+  int Npeaks, NgoodPeaks;
   int nbox[3];
   int mybox[3];
   int Lgrid[3];
@@ -506,6 +530,50 @@ typedef struct
   double SafetyBorder, overhead;
 } subbox_data;
 extern subbox_data subbox;
+
+/* ====================================================================
+   FRAG_OMP — sub-box decomposition across OpenMP threads
+   ====================================================================
+
+   The MPI fragmentation already solves the problem of splitting the
+   causal loop across independent domains, and it solves it WITHOUT any
+   reconciliation: each rank fragments its own sub-box plus a boundary
+   layer, and keeps only the halos whose peak falls in its resolved
+   region.  Every halo is therefore produced by exactly one rank, which
+   already holds every particle it needs.  No stitching, no violation of
+   the z_c ordering.
+
+   FRAG_OMP gives OpenMP threads the same job.  R ranks x T threads uses
+   ONE decomposition into R*T sub-boxes (not a hierarchical split), with
+   rank r owning sub-boxes [r*T, r*T+T).  The equivalence is therefore
+   exactly testable: R ranks x T threads must produce byte-identical
+   catalogs to (R*T) ranks x 1 thread.
+
+   THE INVARIANT, which is the whole reason this differs from the two
+   tiling attempts that failed (archive/omp_parallel_groups and
+   archive/fastfrag-subvolume):
+
+       private state  +  redundant boundary layer  +  NO reconciliation
+
+   Sharing groups[] between threads, even under a lock, turns this back
+   into the 8-colour design and breaks the physics.  Do not do it.
+
+   Implementation note: the fragmentation state below is made
+   threadprivate rather than threaded through a context pointer.  There
+   are ~700 references to it across 8 files; a context parameter would
+   mean rewriting all of them, which is what left FastFrag with a
+   duplicated copy of the accretion/merge criteria.  With threadprivate,
+   build_groups.c needs no source change at all: each thread simply sees
+   its own sub-box.
+
+   Careful: inside a parallel region thread 0 IS the master, so it shares
+   the master's copy.  Rank-level values of these variables are therefore
+   clobbered by thread 0 and must be saved/restored around the region if
+   still needed.
+   ==================================================================== */
+#ifdef FRAG_OMP
+#pragma omp threadprivate(subbox)
+#endif
 
 #ifdef MASS_MAPS
 /* ------------------------------------------------------------ */
@@ -612,6 +680,9 @@ typedef struct
 #endif
 } group_data;
 extern group_data *groups;
+#ifdef FRAG_OMP
+#pragma omp threadprivate(groups)
+#endif
 
 #ifdef PLC
 typedef struct
@@ -639,11 +710,25 @@ typedef struct
   PRODFLOAT z, x[3], v[3]; //,rhor,theta,phi;
 } plcgroup_data;
 extern plcgroup_data *plcgroups;
+#ifdef FRAG_OMP
+/* Each thread accumulates its own light-cone halos: plcgroups is a private
+   buffer and plc.Nstored a private counter, exactly as they are per-rank
+   under MPI.  plc also carries rank-level read-only data (Fstart, Fstop,
+   repls, ...) that set_plc() fills on the master only, so every thread's
+   copy must be seeded from the master before the parallel region.  The
+   periodic flush at build_groups.c:512 is an MPI collective and must stay
+   on the master: see the hoisting note there. */
+#pragma omp threadprivate(plc, plcgroups)
+#endif
 #endif
 
 extern char date_string[25];
 
 extern int *frag_pos, *indices, *indicesY, *sorted_pos, *group_ID, *linking_list;
+#ifdef FRAG_OMP
+/* each thread's pointers address its own slice of the fragmentation arena */
+#pragma omp threadprivate(frag_pos, indices, indicesY, sorted_pos, group_ID, linking_list)
+#endif
 
 /* Dense inverse map of sorted_pos: pos_index[grid_position] = rank in sorted_pos,
    or -1 if that grid position holds no stored particle. Sized at the full subbox
@@ -653,6 +738,172 @@ extern int *pos_index;
 
 extern unsigned int *frag_map, *frag_map_update;
 extern int map_to_be_used;
+#ifdef FRAG_OMP
+#pragma omp threadprivate(pos_index, frag_map, frag_map_update, map_to_be_used)
+#pragma omp threadprivate(wheretoplace_mycat)
+#endif
+
+/* NOTE: the two types below are NOT under FRAG_OMP.  build_groups.c uses
+   bg_state_data in both builds -- with a single file-scope instance when the
+   flag is off -- so that the body of the function is literally the same code
+   in the two configurations. */
+#define NCOUNTERS 15
+
+/* cached per-particle growth weights, indexed by frag[] index (0..Nstored-1).
+   Declared here rather than in build_groups.c because the cache is part of the
+   per-sub-box state below. */
+typedef struct
+{
+  PRODFLOAT w;
+#ifdef TWO_LPT
+  PRODFLOAT w2;
+#ifdef THREE_LPT
+  PRODFLOAT w31, w32;
+#endif
+#endif
+} frag_weight_t;
+
+/* Why build_groups() handed control back.  It is NOT the return value: the
+   return stays 0 = ok / 1 = failure, which every caller already tests.  The
+   reason is a BITMASK because on the production path two of these are true at
+   once: the walk reaches the end of the segment exactly where an output falls
+   due (ScaleDep.nseg == outputs.n, see cosmo.c), so OUTPUT|SEGMENT is the
+   normal return of every segment but the last, and OUTPUT|DONE of the last.
+     OUTPUT  : one or more outputs have become due.  The range that still has
+               to be written is [iout_written, iout) in the CALLER's counting;
+               it may be empty, and that is legal -- see fragment.c.
+     SEGMENT : the walk reached the redshift that closes this segment.  The
+               sub-box must not be walked again until the next segment.
+     DONE    : the walk is exhausted (the last stored particle has been
+               processed).  The sub-box's halos are FINAL and keep
+               contributing to every later output; it is never walked again.
+               This is the NORMAL end of every run, not an error: the sender
+               side of update_distmap() (distribute.c) keeps only particles
+               with Fmax >= outputs.Flast, so in the last segment the pause
+               condition cannot fire and the walk always runs to the end. */
+#define BG_PAUSE_OUTPUT  (1 << 0)
+#define BG_PAUSE_SEGMENT (1 << 1)
+#define BG_PAUSE_DONE    (1 << 2)
+
+/* State that build_groups() used to keep in `static` locals.  It is NOT global
+   state: it is the progress of ONE sub-box through the causal loop (the loop
+   cursor, the output index, the PLC schedule, the event counters) plus the
+   cache of precomputed growth weights.
+   Making it threadprivate would be WRONG: the sub-boxes are first walked
+   sequentially on a single thread, which under threadprivate would still share
+   one copy and let sub-box 1 resume with sub-box 0's cursor.  It has to travel
+   with the arena instead. */
+typedef struct
+{
+  int iout, nstep, nstep_p;
+  int last_z;
+  /* `started` replaces the first_call argument build_groups() used to take.
+     The caller cannot compute it any more: with one segment (nseg == 1, i.e.
+     RECOMPUTE_DISPLACEMENTS off) build_groups is re-entered SEVERAL times
+     inside the same segment, once per output, so `mysegment == 0` is true on
+     re-entries that are not the first.  It has to be the sub-box's own
+     memory of having been entered. */
+  int started;
+  int pause_reason;   /* bitmask of BG_PAUSE_*, see above */
+  unsigned long long counters[NCOUNTERS], all_counters[NCOUNTERS];
+#ifdef PLC
+  int    plc_started, last_check_done;
+  double NextF_PLC, DeltaF_PLC;
+  double plc_span_start;
+#endif
+  /* growth-weight cache.  It must be keyed on the SUB-BOX, not only on the
+     segment: two sub-boxes share the segment index, so a segment-only key
+     would let the second one reuse the first one's weights under its own frag
+     indices.  The F == frag[ind].Fmax guard in set_point does not catch that
+     (it compares against the current frag), so the result would be silently
+     wrong displacements -- plausible, and false. */
+  frag_weight_t *weights;
+  int   weights_cap, weights_n, weights_valid, weights_seg;
+} bg_state_data;
+
+#ifdef FRAG_OMP
+/* One carved arena per sub-box owned by this rank.  The array lives in shared
+   memory and is filled once, by the master, in
+   reallocate_memory_for_fragmentation(); each thread then points its own
+   threadprivate pointers at its entry with bind_subbox_arena().  Keeping the
+   descriptors shared and the pointers private is what lets build_groups.c
+   stay untouched. */
+typedef struct
+{
+  product_data  *frag;
+  group_data    *groups;
+  void          *wheretoplace_mycat;
+#ifdef PLC
+  plcgroup_data *plcgroups;
+  plc_data       plc;      /* per-sub-box light-cone state (Nstored, ...) */
+#endif
+  int           *group_ID, *linking_list, *frag_pos;
+  int           *indices, *indicesY, *sorted_pos, *pos_index;
+  unsigned int  *frag_map, *frag_map_update;
+  /* The sub-box descriptor travels with the arena.  It carries state that
+     evolves during the run (Nstored, Nneeded, ...), so when the sub-boxes are
+     walked SEQUENTIALLY on one thread each rebinding would otherwise discard
+     the previous sub-box's progress.  In the threaded version each thread
+     keeps its own copy and this is just the seed. */
+  subbox_data    sb;
+  int            ngroups;
+  int            valid;    /* 0 until the descriptor has been seeded */
+  bg_state_data  bg;       /* this sub-box's progress through build_groups */
+} frag_arena_data;
+extern frag_arena_data *frag_arenas;
+/* index of the local sub-box this thread is currently bound to */
+extern int frag_current_sub;
+#pragma omp threadprivate(frag_current_sub)
+/* bind: make sub-box t the one this thread works on.  save: write the
+   thread's current state back into slot t.  The serial walk pairs them;
+   in the parallel region each thread binds once. */
+void bind_subbox_arena(int t);
+void save_subbox_arena(int t);
+#endif
+
+/* ====================================================================
+   FRAG_OMP -- iteration over the sub-boxes owned by this rank
+   ====================================================================
+
+   Every phase of the redistribution/sorting part of fragment() is a loop
+   over the rank's sub-boxes, in GLOBAL sub-box order (ThisTask*T + t), with
+   the collective communication kept OUTSIDE the loop: all ranks redistribute
+   for sub-box t, then they report, then they sort.  That is deliberately the
+   same ordering the pure-MPI code has across ranks, which is what makes
+   (R ranks x T sub-boxes) comparable to (R*T ranks x 1 sub-box).
+
+   distribute_alltoall() needs NO changes to serve a sub-box instead of a
+   rank: it publishes the receiver geometry with MPI_Allgather(my_subbox)
+   (distribute.c:418) and the senders intersect their fft-space box against
+   what they received.  Binding the right arena before the call is therefore
+   sufficient -- the routing is learned at runtime, never derived from the
+   rank index.
+
+   With NFragThreads==1 these macros collapse to a single iteration with no
+   binding at all, so the non-FRAG_OMP build executes exactly the original
+   sequence of operations.
+
+   They live in the header, not in fragment.c, because build_groups.c needs
+   them too since step 2: build_groups_finalize() sums the event counters over
+   the arenas before reducing them across ranks.  The output functions will
+   need them in step 3, for the same reason.
+
+   What must NOT be wrapped this way: shift_all_displacements() and
+   scale_products_displacements() mutate products[], which is fft-space state
+   shared by all the sub-boxes of the rank; running them once per sub-box
+   would apply the shift T times.  They stay once per rank per segment,
+   outside the sub-box loop. */
+#ifdef FRAG_OMP
+#define FRAG_NSUB    (NFragThreads)
+#define FRAG_ISUB    (frag_current_sub)
+#define FRAG_BIND(t) bind_subbox_arena(t)
+#define FRAG_SAVE(t) save_subbox_arena(t)
+#else
+#define FRAG_NSUB    1
+#define FRAG_ISUB    0
+#define FRAG_BIND(t) ((void)(t))
+#define FRAG_SAVE(t) ((void)(t))
+#endif
 
 /* fragmentation parameters */
 extern double f_m, f_rm, espo, f_a, f_ra, f_200, sigmaD0;
@@ -700,6 +951,9 @@ typedef struct
 extern memory_data memory;
 
 extern int ngroups;
+#ifdef FRAG_OMP
+#pragma omp threadprivate(ngroups)
+#endif
 
 typedef struct
 {
@@ -896,7 +1150,17 @@ int estimate_file_size(void);
 double compute_Nhalos_in_PLC(double, double);
 
 /* prototypes for functions defined in build_groups.c */
-int build_groups(int, double, int);
+int build_groups(int, double);
+/* The tail of build_groups() -- the event counters, their cross-rank reduce,
+   the final statistics and the teardown -- is a separate function since step
+   2, because it must run AFTER the last output has been written, and the
+   write is now in the caller.  Called once per rank; it loops over the
+   arenas itself. */
+int build_groups_finalize(void);
+/* The progress of sub-box `isub` through the causal loop.  The caller reads
+   pause_reason and iout from it to drive the write.  Without FRAG_OMP there
+   is a single instance and the argument is ignored. */
+bg_state_data *bg_state_of(int isub);
 int quick_build_groups(int);
 int update_map(unsigned int *);
 

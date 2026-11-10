@@ -50,17 +50,30 @@ int compute_mf(int iout)
 		mf.massinbin[i] = 0.0;
 	}
 
-	/* constructs the histograms */
-	for (i = FILAMENT + 1; i <= ngroups; i++)
-		if (groups[i].point >= 0 && groups[i].good && groups[i].Mass >= params.MinHaloMass)
-		{
-			amass = groups[i].Mass * params.ParticleMass;
-			ibin = (int)((log10(amass) - mf.mmin) / DELTAM);
-			if (ibin < 0 || ibin >= mf.NBIN)
-				continue;
-			mf.ninbin_local[ibin]++;
-			mf.massinbin_local[ibin] += amass;
-		}
+	/* Constructs the histograms.  Under FRAG_OMP this rank owns FRAG_NSUB
+	   sub-boxes and its local histogram is the sum over all of them, so that
+	   the single MPI_Reduce below adds up exactly the halos that R*T ranks
+	   would have reduced.  The integer histogram is therefore identical
+	   however the box is decomposed; the double one is NOT, because summing T
+	   arenas here and then reducing over R ranks associates the additions
+	   differently from a reduction over R*T ranks.  That is M2 in the audit:
+	   it moves only the three columns of mf.out that pass through
+	   massinbin[], and leaves the halo counts exact. */
+	for (int isub = 0; isub < FRAG_NSUB; isub++)
+	{
+		FRAG_BIND(isub);
+
+		for (i = FILAMENT + 1; i <= ngroups; i++)
+			if (groups[i].point >= 0 && groups[i].good && groups[i].Mass >= params.MinHaloMass)
+			{
+				amass = groups[i].Mass * params.ParticleMass;
+				ibin = (int)((log10(amass) - mf.mmin) / DELTAM);
+				if (ibin < 0 || ibin >= mf.NBIN)
+					continue;
+				mf.ninbin_local[ibin]++;
+				mf.massinbin_local[ibin] += amass;
+			}
+	}
 
 	/* sums counters over all tasks */
 	MPI_Reduce(mf.ninbin_local, mf.ninbin, mf.NBIN, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
@@ -222,19 +235,131 @@ int compute_mf(int iout)
 
 */
 
+/* Fills the catalog of the sub-box that is currently bound into mycat and
+   returns the number of halos it holds.
+
+   Split out of write_catalog() because under FRAG_OMP it is called once per
+   sub-box of this rank: every sub-box is a virtual task and contributes its
+   own block to the file, exactly as a rank of an (R*T) x 1 run does. */
+static int fill_mycat(int iout, double hfactor, double *GGrid, catalog_data *mycat)
+{
+	int i, j, igood;
+	double SGrid[3];
+	pos_data obj1;
+
+	/* The origin of the sub-box belongs to the bound arena, so it has to be
+	   read here and not once for the whole rank. */
+	SGrid[0] = (double)subbox.stabl[_x_];
+	SGrid[1] = (double)subbox.stabl[_y_];
+	SGrid[2] = (double)subbox.stabl[_z_];
+
+	for (i = FILAMENT + 1, igood = 0; i <= ngroups; i++)
+		if (groups[i].point >= 0 && groups[i].good &&
+			groups[i].Mass >= params.MinHaloMass)
+		{
+			set_obj(i, outputs.F[iout], &obj1);
+			set_obj_vel(i, outputs.F[iout], &obj1);
+			mycat[igood].name = groups[i].name;
+#ifndef LIGHT_OUTPUT
+			mycat[igood].n = groups[i].Mass;
+#endif
+			mycat[igood].M = groups[i].Mass * params.ParticleMass * hfactor;
+			for (j = 0; j < 3; j++)
+			{
+				/* q and x are in sub-box coordinates, they are transformed
+				   to global box coordinates (forcing PBCs) */
+				mycat[igood].q[j] = groups[i].Pos[j] + SGrid[j];
+				if (mycat[igood].q[j] < 0)
+					mycat[igood].q[j] += GGrid[j];
+				if (mycat[igood].q[j] >= GGrid[j])
+					mycat[igood].q[j] -= GGrid[j];
+				mycat[igood].q[j] *= params.InterPartDist * hfactor;
+
+				/* displacement is done up to ORDER_FOR_CATALOG */
+				mycat[igood].x[j] = q2x(j, &obj1, subbox.pbc[j], (double)subbox.Lgwbl[j], ORDER_FOR_CATALOG) + SGrid[j];
+				if (mycat[igood].x[j] < 0)
+					mycat[igood].x[j] += GGrid[j];
+				if (mycat[igood].x[j] >= GGrid[j])
+					mycat[igood].x[j] -= GGrid[j];
+				mycat[igood].x[j] *= params.InterPartDist * hfactor;
+				mycat[igood].v[j] = vel(j, &obj1);
+			}
+			igood++;
+		}
+
+	return igood;
+}
+
+/* How many halos the bound sub-box will contribute. */
+static int count_mycat(void)
+{
+	int i, ngood;
+
+	for (i = FILAMENT + 1, ngood = 0; i <= ngroups; i++)
+		if (groups[i].point >= 0 && groups[i].good &&
+			groups[i].Mass >= params.MinHaloMass)
+			ngood++;
+
+	return ngood;
+}
+
+/* Emits the block of one virtual task: the count record and, when the count is
+   not zero, the records themselves.  The collector calls it both for its own
+   sub-boxes and for every block it receives, so the two copies of this code
+   that used to sit in write_catalog() can no longer drift apart. */
+static void write_catalog_block(FILE *file, catalog_data *mycat, int ngood)
+{
+	int igood, idummy;
+
+	if (params.CatalogInAscii)
+	{
+		for (igood = 0; igood < ngood; igood++)
+#ifndef LIGHT_OUTPUT
+			fprintf(file, " %12Lu %13.6e %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %12d\n",
+#else
+			fprintf(file, " %12Lu %13.6e %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f\n",
+#endif
+					mycat[igood].name,
+					mycat[igood].M,
+					mycat[igood].q[0], mycat[igood].q[1], mycat[igood].q[2],
+					mycat[igood].x[0], mycat[igood].x[1], mycat[igood].x[2],
+					mycat[igood].v[0], mycat[igood].v[1], mycat[igood].v[2]
+#ifndef LIGHT_OUTPUT
+					,
+					mycat[igood].n
+#endif
+			);
+
+		return;
+	}
+
+	idummy = sizeof(int);
+	fwrite(&idummy, sizeof(int), 1, file);
+	fwrite(&ngood, sizeof(int), 1, file);
+	fwrite(&idummy, sizeof(int), 1, file);
+
+	if (ngood)
+	{
+		idummy = ngood * sizeof(catalog_data);
+		fwrite(&idummy, sizeof(int), 1, file);
+		for (igood = 0; igood < ngood; igood++)
+			fwrite(mycat + igood, sizeof(catalog_data), 1, file);
+		fwrite(&idummy, sizeof(int), 1, file);
+	}
+}
+
 int write_catalog(int iout)
 {
 	/* Writes the group catalogues */
 
-	int igood, i, ngood, nhalos, j;
-	double hfactor, GGrid[3], SGrid[3];
+	int ngood, nhalos;
+	double hfactor, GGrid[3];
 	char filename[LBLENGTH], labh[3];
-	int NTasksPerFile, collector, itask, next, ThisFile;
+	int NTasksPerFile, NRanksPerFile, collector, itask, next, ThisFile;
 	catalog_data *mycat;
-	FILE *file;
+	FILE *file = NULL;
 	MPI_Status status;
 	int idummy;
-	pos_data obj1;
 
 	/* ordering of coordinates to accomodate for rotation caused by fft ordering */
 
@@ -248,13 +373,38 @@ int write_catalog(int iout)
 	GGrid[0] = (double)MyGrids[0].GSglobal[_x_];
 	GGrid[1] = (double)MyGrids[0].GSglobal[_y_];
 	GGrid[2] = (double)MyGrids[0].GSglobal[_z_];
-	SGrid[0] = (double)subbox.stabl[_x_];
-	SGrid[1] = (double)subbox.stabl[_y_];
-	SGrid[2] = (double)subbox.stabl[_z_];
 
-	NTasksPerFile = NTasks / params.NumFiles;
-	ThisFile = ThisTask / NTasksPerFile;
-	collector = ThisFile * NTasksPerFile;
+	/* VIRTUAL TASKS.  The file is a sequence of blocks, one per contributing
+	   task, and under FRAG_OMP the contributing unit is the SUB-BOX, not the
+	   rank: a rank owns FRAG_NSUB of them and emits FRAG_NSUB consecutive
+	   blocks, in the order of the global sub-box index ThisTask*T+t.  That is
+	   what makes this file identical to the one written by R*T ranks with one
+	   sub-box each, and it is the contract M1 of the audit: the count in the
+	   header is the number of VIRTUAL tasks per file.
+
+	   The arithmetic on the RANKS below is left exactly as it was, and it can
+	   be: NumFiles is forced to be a divisor of NTasks (initialization.c), so
+	   every file owns a whole number of ranks and the sub-boxes of one rank
+	   never straddle two files -- which would otherwise mean sending the
+	   blocks of a single rank to two different collectors.  The check below
+	   states that precondition instead of assuming it in silence. */
+	if (NTasks % params.NumFiles)
+	{
+		if (!ThisTask)
+		{
+			printf("ERROR: NumFiles=%d does not divide NTasks=%d, so the sub-boxes of a\n",
+				   params.NumFiles, NTasks);
+			printf("       rank would straddle two catalog files.  This is not supposed to\n");
+			printf("       be reachable: initialization.c fixes NumFiles to a divisor.\n");
+			fflush(stdout);
+		}
+		return 1;
+	}
+
+	NRanksPerFile = NTasks / params.NumFiles;
+	NTasksPerFile = NRanksPerFile * FRAG_NSUB;
+	ThisFile = ThisTask / NRanksPerFile;
+	collector = ThisFile * NRanksPerFile;
 
 	/* output in H100 or in Htrue */
 	if (params.OutputInH100)
@@ -262,60 +412,25 @@ int write_catalog(int iout)
 	else
 		hfactor = 1.0;
 
-	/* each processor builds the catalogue */
+	/* Every sub-box checks that its block fits in its own buffer BEFORE any
+	   message is sent.  Checking here rather than next to the fill is what
+	   preserves the original property that no rank can bail out while the
+	   collector is already waiting in MPI_Recv. */
+	for (int isub = 0; isub < FRAG_NSUB; isub++)
+	{
+		FRAG_BIND(isub);
+		if (count_mycat() * sizeof(catalog_data) > subbox.PredNpeaks * sizeof(histories_data))
+		{
+			printf("ERROR on task %d: surprisingly, memory reserved to mycat is insufficient in write_catalog\n", ThisTask);
+			fflush(stdout);
+			return 1;
+		}
+	}
+
 	nhalos = 0;
-	for (i = FILAMENT + 1, ngood = 0; i <= ngroups; i++)
-		if (groups[i].point >= 0 && groups[i].good &&
-			groups[i].Mass >= params.MinHaloMass)
-			ngood++;
 
-	/* space to store catalogs */
-	mycat = (catalog_data *)wheretoplace_mycat;
-	if (ngood * sizeof(catalog_data) > subbox.PredNpeaks * sizeof(histories_data))
-	{
-		printf("ERROR on task %d: surprisingly, memory reserved to mycat is insufficient in write_catalog\n", ThisTask);
-		fflush(stdout);
-		return 1;
-	}
-
-	if (ngood)
-	{
-		for (i = FILAMENT + 1, igood = 0; i <= ngroups; i++)
-			if (groups[i].point >= 0 && groups[i].good &&
-				groups[i].Mass >= params.MinHaloMass)
-			{
-				set_obj(i, outputs.F[iout], &obj1);
-				set_obj_vel(i, outputs.F[iout], &obj1);
-				mycat[igood].name = groups[i].name;
-#ifndef LIGHT_OUTPUT
-				mycat[igood].n = groups[i].Mass;
-#endif
-				mycat[igood].M = groups[i].Mass * params.ParticleMass * hfactor;
-				for (j = 0; j < 3; j++)
-				{
-					/* q and x are in sub-box coordinates, they are transformed
-					   to global box coordinates (forcing PBCs) */
-					mycat[igood].q[j] = groups[i].Pos[j] + SGrid[j];
-					if (mycat[igood].q[j] < 0)
-						mycat[igood].q[j] += GGrid[j];
-					if (mycat[igood].q[j] >= GGrid[j])
-						mycat[igood].q[j] -= GGrid[j];
-					mycat[igood].q[j] *= params.InterPartDist * hfactor;
-
-					/* displacement is done up to ORDER_FOR_CATALOG */
-					mycat[igood].x[j] = q2x(j, &obj1, subbox.pbc[j], (double)subbox.Lgwbl[j], ORDER_FOR_CATALOG) + SGrid[j];
-					if (mycat[igood].x[j] < 0)
-						mycat[igood].x[j] += GGrid[j];
-					if (mycat[igood].x[j] >= GGrid[j])
-						mycat[igood].x[j] -= GGrid[j];
-					mycat[igood].x[j] *= params.InterPartDist * hfactor;
-					mycat[igood].v[j] = vel(j, &obj1);
-				}
-				igood++;
-			}
-	}
-
-	/* The collector task opens the file and writes its catalogue */
+	/* The collector task opens the file, writes the header, and then writes
+	   its own sub-boxes: they are the first blocks of the file. */
 	if (ThisTask == collector)
 	{
 		if (params.NumFiles > 1)
@@ -349,24 +464,6 @@ int write_catalog(int iout)
 			fprintf(file, "#   12) number of particles\n");
 #endif
 			fprintf(file, "#\n");
-
-			if (ngood)
-				for (igood = 0; igood < ngood; igood++)
-#ifndef LIGHT_OUTPUT
-					fprintf(file, " %12Lu %13.6e %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %12d\n",
-#else
-					fprintf(file, " %12Lu %13.6e %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f\n",
-#endif
-							mycat[igood].name,
-							mycat[igood].M,
-							mycat[igood].q[0], mycat[igood].q[1], mycat[igood].q[2],
-							mycat[igood].x[0], mycat[igood].x[1], mycat[igood].x[2],
-							mycat[igood].v[0], mycat[igood].v[1], mycat[igood].v[2]
-#ifndef LIGHT_OUTPUT
-							,
-							mycat[igood].n
-#endif
-					);
 		}
 		else
 		{
@@ -377,23 +474,16 @@ int write_catalog(int iout)
 			fwrite(&idummy, sizeof(int), 1, file);
 			idummy = 2 * sizeof(int);
 			fwrite(&idummy, sizeof(int), 1, file);
-
-			idummy = sizeof(int);
-			fwrite(&idummy, sizeof(int), 1, file);
-			fwrite(&ngood, sizeof(int), 1, file);
-			fwrite(&idummy, sizeof(int), 1, file);
-
-			if (ngood)
-			{
-				idummy = ngood * sizeof(catalog_data);
-				fwrite(&idummy, sizeof(int), 1, file);
-				for (igood = 0; igood < ngood; igood++)
-					fwrite(mycat + igood, sizeof(catalog_data), 1, file);
-				fwrite(&idummy, sizeof(int), 1, file);
-			}
 		}
 
-		nhalos += ngood;
+		for (int isub = 0; isub < FRAG_NSUB; isub++)
+		{
+			FRAG_BIND(isub);
+			mycat = (catalog_data *)wheretoplace_mycat;
+			ngood = fill_mycat(iout, hfactor, GGrid, mycat);
+			write_catalog_block(file, mycat, ngood);
+			nhalos += ngood;
+		}
 	}
 
 	/* loop on other tasks that must give data to collector
@@ -402,65 +492,47 @@ int write_catalog(int iout)
 	   then itask sends the groups to collector (and deallocates mycat)
 	   while collector (allocates mycat and) receives the groups;
 	   finally collector writes mycat on the file
+
+	   Under FRAG_OMP each rank of the file sends its FRAG_NSUB blocks in
+	   sub-box order, and the collector writes them in the order they arrive:
+	   messages between two given ranks are delivered in order, so the file
+	   ends up in global sub-box order.
 	*/
-	for (next = 1; next < NTasksPerFile; next++)
+	for (next = 1; next < NRanksPerFile; next++)
 	{
 		itask = collector + next;
 
 		if (ThisTask == collector)
 		{
-			ngood = 0;
-			MPI_Recv(&ngood, 1, MPI_INT, itask, 0, MPI_COMM_WORLD, &status);
+			/* An incoming block lands in the buffer of sub-box 0, whose own
+			   block is already on disc.  Every arena reserves the same space,
+			   so it is large enough for any sender's block. */
+			FRAG_BIND(0);
+			mycat = (catalog_data *)wheretoplace_mycat;
 
-			if (!params.CatalogInAscii)
+			for (int isub = 0; isub < FRAG_NSUB; isub++)
 			{
-				idummy = sizeof(int);
-				fwrite(&idummy, sizeof(int), 1, file);
-				fwrite(&ngood, sizeof(int), 1, file);
-				fwrite(&idummy, sizeof(int), 1, file);
-			}
+				ngood = 0;
+				MPI_Recv(&ngood, 1, MPI_INT, itask, 0, MPI_COMM_WORLD, &status);
 
-			if (ngood)
-			{
-				MPI_Recv(mycat, ngood * sizeof(catalog_data), MPI_CHAR, itask, 0, MPI_COMM_WORLD, &status);
+				if (ngood)
+					MPI_Recv(mycat, ngood * sizeof(catalog_data), MPI_CHAR, itask, 0, MPI_COMM_WORLD, &status);
 
-				if (params.CatalogInAscii)
-				{
-					for (igood = 0; igood < ngood; igood++)
-#ifndef LIGHT_OUTPUT
-						fprintf(file, " %12Lu %13.6e %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %12d\n",
-#else
-						fprintf(file, " %12Lu %13.6e %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f\n",
-#endif
-								mycat[igood].name,
-								mycat[igood].M,
-								mycat[igood].q[0], mycat[igood].q[1], mycat[igood].q[2],
-								mycat[igood].x[0], mycat[igood].x[1], mycat[igood].x[2],
-								mycat[igood].v[0], mycat[igood].v[1], mycat[igood].v[2]
-#ifndef LIGHT_OUTPUT
-								,
-								mycat[igood].n
-#endif
-						);
-				}
-				else
-				{
-					idummy = ngood * sizeof(catalog_data);
-					fwrite(&idummy, sizeof(int), 1, file);
-					for (igood = 0; igood < ngood; igood++)
-						fwrite(mycat + igood, sizeof(catalog_data), 1, file);
-					fwrite(&idummy, sizeof(int), 1, file);
-				}
-
+				write_catalog_block(file, mycat, ngood);
 				nhalos += ngood;
 			}
 		}
 		else if (ThisTask == itask)
 		{
-			MPI_Send(&ngood, 1, MPI_INT, collector, 0, MPI_COMM_WORLD);
-			if (ngood)
+			for (int isub = 0; isub < FRAG_NSUB; isub++)
 			{
-				MPI_Send(mycat, ngood * sizeof(catalog_data), MPI_CHAR, collector, 0, MPI_COMM_WORLD);
+				FRAG_BIND(isub);
+				mycat = (catalog_data *)wheretoplace_mycat;
+				ngood = fill_mycat(iout, hfactor, GGrid, mycat);
+
+				MPI_Send(&ngood, 1, MPI_INT, collector, 0, MPI_COMM_WORLD);
+				if (ngood)
+					MPI_Send(mycat, ngood * sizeof(catalog_data), MPI_CHAR, collector, 0, MPI_COMM_WORLD);
 			}
 		}
 	}
@@ -867,66 +939,47 @@ int write_PLC(int flag)
 }
 #endif
 
-#ifdef ONLYFORFIRSTBHS
-int write_histories(int iout)
-#else
-int write_histories(void)
-#endif
+/* How many branches the bound sub-box will contribute. */
+static int count_histories(void)
 {
-	/* writes merger histories at the end of the run */
+	int i, nbranch_all;
 
-	int i, commint[2], ntrees, nbranch_all, nbranch_tree, ntrees_global, nbranch_global,
-		ibranch, thisbranch, thistree, itree;
-	char filename[LBLENGTH];
-	int NTasksPerFile, collector, itask, next, ThisFile;
-	histories_data *mycat;
-	FILE *file;
-	MPI_Status status;
-	int idummy;
+	for (i = FILAMENT + 1, nbranch_all = 0; i <= ngroups; i++)
+		if (groups[groups[i].halo_app].good &&                     /* if the halo belongs to a good group */
+			groups[groups[i].halo_app].Mass >= params.MinHaloMass) /* and if its mass is large enough */
+			nbranch_all++;
 
-	if (params.DoNotWriteHistories)
-	{
-		if (!ThisTask)
-			printf("Merger histories will not be written\n");
-		return 0;
-	}
+	return nbranch_all;
+}
 
-	NTasksPerFile = NTasks / params.NumFiles;
-	ThisFile = ThisTask / NTasksPerFile;
-	collector = ThisFile * NTasksPerFile;
+/* Builds the merger-history catalog of the bound sub-box into mycat and
+   returns, through ntrees_out, the number of trees it contains.  nbranch_all
+   is the count from count_histories().
+
+   Split out of write_histories() because under FRAG_OMP it runs once per
+   sub-box of this rank: it writes into the arena's own mycat buffer and
+   mutates that arena's groups[] (trackT/trackC), so it must run with the
+   sub-box bound. */
+static void build_histories(histories_data *mycat, int nbranch_all, int *ntrees_out)
+{
+	int i, ntrees, nbranch_tree, ibranch, thisbranch, next;
 
 	for (i = 0; i <= ngroups; i++)
 		groups[i].trackT = 0;
 	for (i = 0; i <= ngroups; i++)
 		groups[i].trackC = 0;
 
-	/* each processor builds its catalogue */
-
-	/* this loop counts the total number of branches in the local catalog */
-	nbranch_all = ntrees = 0;
-	for (i = FILAMENT + 1, nbranch_all = 0; i <= ngroups; i++)
-		if (groups[groups[i].halo_app].good &&					   /* if the halo belongs to a good group */
-			groups[groups[i].halo_app].Mass >= params.MinHaloMass) /* and if its mass is large enough */
-			nbranch_all++;
-
-	mycat = (histories_data *)wheretoplace_mycat;
-	if (nbranch_all * sizeof(histories_data) > subbox.PredNpeaks * sizeof(histories_data))
-	{
-		printf("ERROR on task %d: surprisingly, memory reserved to mycat is insufficient in write_histories\n", ThisTask);
-		fflush(stdout);
-		return 1;
-	}
+	ntrees = 0;
 
 	/* assign the catalog by looping on all the trees */
 	if (nbranch_all)
 	{
-		ntrees = 0;		/* number of trees (of main halos at the final redshift) */
 		thisbranch = 0; /* this is the counter of the number of stored halos (branches) */
 
 		/* loop on main halos */
 		for (i = FILAMENT + 1, ntrees = 0; i <= ngroups; i++)
-			if (groups[i].halo_app == i &&			  /* if this is a main halo */
-				groups[i].good &&					  /* and if it is a good one */
+			if (groups[i].halo_app == i &&            /* if this is a main halo */
+				groups[i].good &&                     /* and if it is a good one */
 				groups[i].Mass >= params.MinHaloMass) /* and if its mass is large enough */
 			{
 				++ntrees;
@@ -942,7 +995,7 @@ int write_histories(void)
 
 				ibranch = 0; /* this is the counter of branches within the tree, starting from zero
 						but zero is assigned to the main halo, whose nick will be nbranch_tree */
-				next = i;	 /* this is the pointer to the halo in the main catalog */
+				next = i;    /* this is the pointer to the halo in the main catalog */
 				/* NB: we start from the main halo */
 
 				do
@@ -972,14 +1025,181 @@ int write_histories(void)
 			}
 	}
 
+	*ntrees_out = ntrees;
+}
+
+/* Emits the block of one virtual task.  The collector calls it for its own
+   sub-boxes and for every block it receives; thistree is the running tree
+   number of the whole file, used by the ascii format only. */
+static void write_histories_block(FILE *file, histories_data *mycat,
+								  int ntrees, int nbranch_all, int *thistree)
+{
+	int itree, ibranch, thisbranch, nbranch_tree, idummy;
+
+	if (!nbranch_all)
+		return;
+
+	thisbranch = 0;
+	if (params.CatalogInAscii)
+	{
+		for (itree = 0; itree < ntrees; itree++)
+		{
+			nbranch_tree = mycat[thisbranch].nick;
+			fprintf(file, "#Tree %d, Nbranches=%d\n", (*thistree)++, nbranch_tree);
+			for (ibranch = 0; ibranch < nbranch_tree; ibranch++)
+			{
+				fprintf(file, " %12Ld %6d %6d %6d %9d %9d %9.4f %9.4f %9.4f\n",
+						mycat[thisbranch].name,
+						mycat[thisbranch].nick,
+						mycat[thisbranch].ll,
+						mycat[thisbranch].mw,
+						mycat[thisbranch].mass,
+						mycat[thisbranch].mam,
+						mycat[thisbranch].zme,
+						mycat[thisbranch].zpe,
+						mycat[thisbranch].zap);
+				++thisbranch;
+			}
+		}
+	}
+	else
+	{
+#ifndef LIGHT_OUTPUT
+		idummy = sizeof(int);
+		fwrite(&idummy, sizeof(int), 1, file);
+		fwrite(&ntrees, sizeof(int), 1, file);
+		fwrite(&idummy, sizeof(int), 1, file);
+
+		idummy = ntrees * sizeof(int);
+		fwrite(&idummy, sizeof(int), 1, file);
+		for (itree = 0, ibranch = 0; itree < ntrees; itree++)
+		{
+			fwrite(&mycat[ibranch].nick, sizeof(int), 1, file);
+			ibranch += mycat[ibranch].nick;
+		}
+		fwrite(&idummy, sizeof(int), 1, file);
+
+		idummy = nbranch_all * sizeof(histories_data);
+		fwrite(&idummy, sizeof(int), 1, file);
+#endif
+		for (ibranch = 0; ibranch < nbranch_all; ibranch++)
+			fwrite(mycat + ibranch, sizeof(histories_data), 1, file);
+#ifndef LIGHT_OUTPUT
+		fwrite(&idummy, sizeof(int), 1, file);
+#endif
+
+		/*
+		for (itree=0; itree<ntrees; itree++)
+		  {
+			nbranch_tree=mycat[thisbranch].nick;
+			idummy=2*sizeof(int);
+			fwrite(&idummy,sizeof(int),1,file);
+			fwrite(&thistree,sizeof(int),1,file);
+			fwrite(&nbranch_tree,sizeof(int),1,file);
+			++thistree;
+			fwrite(&idummy,sizeof(int),1,file);
+
+			idummy=nbranch_tree*sizeof(histories_data);
+			fwrite(&idummy,sizeof(int),1,file);
+			for (ibranch=0; ibranch<nbranch_tree; ibranch++)
+		  fwrite(mycat+thisbranch++,sizeof(histories_data),1,file);
+			idummy=nbranch_tree*sizeof(histories_data);
+			fwrite(&idummy,sizeof(int),1,file);
+			} */
+	}
+}
+
+#ifdef ONLYFORFIRSTBHS
+int write_histories(int iout)
+#else
+int write_histories(void)
+#endif
+{
+	/* writes merger histories at the end of the run */
+
+	int commint[2], ntrees, nbranch_all, ntrees_global = 0, nbranch_global = 0, thistree;
+	char filename[LBLENGTH];
+	int NRanksPerFile, collector, itask, next, ThisFile;
+	histories_data *mycat;
+	FILE *file = NULL;
+	MPI_Status status;
+	int idummy;
+	int *ntrees_sub, *nbranch_sub;
+
+	if (params.DoNotWriteHistories)
+	{
+		if (!ThisTask)
+			printf("Merger histories will not be written\n");
+		return 0;
+	}
+
+	/* VIRTUAL TASKS: see the long comment in write_catalog().  Each sub-box is
+	   a virtual task and contributes its own block, in global sub-box order.
+	   This file has no task count in its header -- the header carries the
+	   total number of trees and branches -- so here the sub-boxes only have to
+	   add their counts to those totals. */
+	if (NTasks % params.NumFiles)
+	{
+		if (!ThisTask)
+		{
+			printf("ERROR: NumFiles=%d does not divide NTasks=%d (see write_catalog)\n",
+				   params.NumFiles, NTasks);
+			fflush(stdout);
+		}
+		return 1;
+	}
+
+	NRanksPerFile = NTasks / params.NumFiles;
+	ThisFile = ThisTask / NRanksPerFile;
+	collector = ThisFile * NRanksPerFile;
+
+	ntrees_sub = (int *)malloc(FRAG_NSUB * sizeof(int));
+	nbranch_sub = (int *)malloc(FRAG_NSUB * sizeof(int));
+	if (ntrees_sub == NULL || nbranch_sub == NULL)
+	{
+		printf("ERROR on task %d: cannot allocate the per-sub-box counters in write_histories\n", ThisTask);
+		fflush(stdout);
+		free(ntrees_sub);
+		free(nbranch_sub);
+		return 1;
+	}
+
+	/* Each sub-box builds its own catalogue, in its own buffer.  All of them
+	   have to be built before anything is written, because the header carries
+	   the total number of trees and branches of the file; the buffers survive
+	   because every arena has one of its own. */
+	ntrees = nbranch_all = 0;
+	for (int isub = 0; isub < FRAG_NSUB; isub++)
+	{
+		FRAG_BIND(isub);
+
+		nbranch_sub[isub] = count_histories();
+		if (nbranch_sub[isub] * sizeof(histories_data) > subbox.PredNpeaks * sizeof(histories_data))
+		{
+			printf("ERROR on task %d: surprisingly, memory reserved to mycat is insufficient in write_histories\n", ThisTask);
+			fflush(stdout);
+			free(ntrees_sub);
+			free(nbranch_sub);
+			return 1;
+		}
+
+		build_histories((histories_data *)wheretoplace_mycat, nbranch_sub[isub],
+						&ntrees_sub[isub]);
+
+		ntrees += ntrees_sub[isub];
+		nbranch_all += nbranch_sub[isub];
+	}
+
 	/* computes the total number of trees and branches in the file */
 	/* NB: this could be done by a reduce, but redefining the communicator is boring */
+	/* NB2: one message per RANK, carrying the sums over its sub-boxes: integer
+	   sums are exact, so the totals are the same as those of R*T ranks */
 	if (ThisTask == collector)
 	{
 		ntrees_global = ntrees;
 		nbranch_global = nbranch_all;
 	}
-	for (next = 1; next < NTasksPerFile; next++)
+	for (next = 1; next < NRanksPerFile; next++)
 	{
 		itask = collector + next;
 		if (ThisTask == collector)
@@ -997,6 +1217,7 @@ int write_histories(void)
 	}
 
 	/* collector task opens the file and writes the header */
+	thistree = 0;
 	if (ThisTask == collector)
 	{
 
@@ -1034,7 +1255,6 @@ int write_histories(void)
 			fprintf(file, "#\n");
 			fprintf(file, "# Ntrees & Nbranches: \n");
 			fprintf(file, " %d  %d\n", ntrees_global, nbranch_global);
-			thistree = 0;
 		}
 		else
 		{
@@ -1051,80 +1271,13 @@ int write_histories(void)
 			fwrite(&nbranch_global, sizeof(int), 1, file);
 			fwrite(&idummy, sizeof(int), 1, file);
 		}
-	}
 
-	/* collector writes its catalog */
-	if (ThisTask == collector)
-	{
-		if (nbranch_all)
+		/* collector writes its own sub-boxes: they are the first blocks */
+		for (int isub = 0; isub < FRAG_NSUB; isub++)
 		{
-			thisbranch = 0;
-			if (params.CatalogInAscii)
-			{
-				for (itree = 0; itree < ntrees; itree++)
-				{
-					nbranch_tree = mycat[thisbranch].nick;
-					fprintf(file, "#Tree %d, Nbranches=%d\n", thistree++, nbranch_tree);
-					for (ibranch = 0; ibranch < nbranch_tree; ibranch++)
-					{
-						fprintf(file, " %12Ld %6d %6d %6d %9d %9d %9.4f %9.4f %9.4f\n",
-								mycat[thisbranch].name,
-								mycat[thisbranch].nick,
-								mycat[thisbranch].ll,
-								mycat[thisbranch].mw,
-								mycat[thisbranch].mass,
-								mycat[thisbranch].mam,
-								mycat[thisbranch].zme,
-								mycat[thisbranch].zpe,
-								mycat[thisbranch].zap);
-						++thisbranch;
-					}
-				}
-			}
-			else
-			{
-
-#ifndef LIGHT_OUTPUT
-				idummy = sizeof(int);
-				fwrite(&idummy, sizeof(int), 1, file);
-				fwrite(&ntrees, sizeof(int), 1, file);
-				fwrite(&idummy, sizeof(int), 1, file);
-
-				idummy = ntrees * sizeof(int);
-				fwrite(&idummy, sizeof(int), 1, file);
-				for (itree = 0, ibranch = 0; itree < ntrees; itree++)
-				{
-					fwrite(&mycat[ibranch].nick, sizeof(int), 1, file);
-					ibranch += mycat[ibranch].nick;
-				}
-				fwrite(&idummy, sizeof(int), 1, file);
-
-				idummy = nbranch_all * sizeof(histories_data);
-				fwrite(&idummy, sizeof(int), 1, file);
-#endif
-				for (ibranch = 0; ibranch < nbranch_all; ibranch++)
-					fwrite(mycat + ibranch, sizeof(histories_data), 1, file);
-#ifndef LIGHT_OUTPUT
-				fwrite(&idummy, sizeof(int), 1, file);
-#endif
-
-				/*
-					nbranch_tree=mycat[thisbranch].nick;
-					idummy=2*sizeof(int);
-					fwrite(&idummy,sizeof(int),1,file);
-					fwrite(&thistree,sizeof(int),1,file);
-					fwrite(&nbranch_tree,sizeof(int),1,file);
-					++thistree;
-					fwrite(&idummy,sizeof(int),1,file);
-
-					idummy=nbranch_tree*sizeof(histories_data);
-					fwrite(&idummy,sizeof(int),1,file);
-					for (ibranch=0; ibranch<nbranch_tree; ibranch++)
-					  fwrite(mycat+thisbranch++,sizeof(histories_data),1,file);
-					idummy=nbranch_tree*sizeof(histories_data);
-					fwrite(&idummy,sizeof(int),1,file);
-					} */
-			}
+			FRAG_BIND(isub);
+			write_histories_block(file, (histories_data *)wheretoplace_mycat,
+								  ntrees_sub[isub], nbranch_sub[isub], &thistree);
 		}
 	}
 
@@ -1134,103 +1287,51 @@ int write_histories(void)
 	   then itask sends the groups to collector (and deallocates mycat)
 	   while collector (allocates mycat and) receives the groups;
 	   finally collector writes mycat on the file
+
+	   Under FRAG_OMP each rank sends its FRAG_NSUB blocks in sub-box order,
+	   and messages between two given ranks are delivered in order, so the file
+	   ends up in global sub-box order.
 	*/
 
-	for (next = 1; next < NTasksPerFile; next++)
+	for (next = 1; next < NRanksPerFile; next++)
 	{
 		itask = collector + next;
 
 		if (ThisTask == collector)
 		{
-			MPI_Recv(commint, 2, MPI_INT, itask, 0, MPI_COMM_WORLD, &status);
-			nbranch_all = commint[0];
-			ntrees = commint[1];
+			/* An incoming block lands in the buffer of sub-box 0, whose own
+			   block is already on disc.  Every arena reserves the same space,
+			   so it is large enough for any sender's block. */
+			FRAG_BIND(0);
+			mycat = (histories_data *)wheretoplace_mycat;
 
-			if (nbranch_all)
+			for (int isub = 0; isub < FRAG_NSUB; isub++)
 			{
-				MPI_Recv(mycat, nbranch_all * sizeof(histories_data), MPI_CHAR, itask, 0, MPI_COMM_WORLD, &status);
+				MPI_Recv(commint, 2, MPI_INT, itask, 0, MPI_COMM_WORLD, &status);
+				nbranch_all = commint[0];
+				ntrees = commint[1];
+
+				if (nbranch_all)
+					MPI_Recv(mycat, nbranch_all * sizeof(histories_data), MPI_CHAR, itask, 0, MPI_COMM_WORLD, &status);
 
 				/* writes the catalog that has just received */
-				thisbranch = 0;
-				if (params.CatalogInAscii)
-				{
-					for (itree = 0; itree < ntrees; itree++)
-					{
-						nbranch_tree = mycat[thisbranch].nick;
-						fprintf(file, "#Tree %d, Nbranches=%d\n", thistree++, nbranch_tree);
-						for (ibranch = 0; ibranch < nbranch_tree; ibranch++)
-						{
-							fprintf(file, " %12Ld %6d %6d %6d %9d %9d %9.4f %9.4f %9.4f\n",
-									mycat[thisbranch].name,
-									mycat[thisbranch].nick,
-									mycat[thisbranch].ll,
-									mycat[thisbranch].mw,
-									mycat[thisbranch].mass,
-									mycat[thisbranch].mam,
-									mycat[thisbranch].zme,
-									mycat[thisbranch].zpe,
-									mycat[thisbranch].zap);
-							++thisbranch;
-						}
-					}
-				}
-				else
-				{
-#ifndef LIGHT_OUTPUT
-					idummy = sizeof(int);
-					fwrite(&idummy, sizeof(int), 1, file);
-					fwrite(&ntrees, sizeof(int), 1, file);
-					fwrite(&idummy, sizeof(int), 1, file);
-
-					idummy = ntrees * sizeof(int);
-					fwrite(&idummy, sizeof(int), 1, file);
-					for (itree = 0, ibranch = 0; itree < ntrees; itree++)
-					{
-						fwrite(&mycat[ibranch].nick, sizeof(int), 1, file);
-						ibranch += mycat[ibranch].nick;
-					}
-					fwrite(&idummy, sizeof(int), 1, file);
-
-					idummy = nbranch_all * sizeof(histories_data);
-					fwrite(&idummy, sizeof(int), 1, file);
-#endif
-					for (ibranch = 0; ibranch < nbranch_all; ibranch++)
-						fwrite(mycat + ibranch, sizeof(histories_data), 1, file);
-#ifndef LIGHT_OUTPUT
-					fwrite(&idummy, sizeof(int), 1, file);
-#endif
-
-					/*
-					for (itree=0; itree<ntrees; itree++)
-					  {
-						nbranch_tree=mycat[thisbranch].nick;
-						idummy=2*sizeof(int);
-						fwrite(&idummy,sizeof(int),1,file);
-						fwrite(&thistree,sizeof(int),1,file);
-						fwrite(&nbranch_tree,sizeof(int),1,file);
-						++thistree;
-						fwrite(&idummy,sizeof(int),1,file);
-
-						idummy=nbranch_tree*sizeof(histories_data);
-						fwrite(&idummy,sizeof(int),1,file);
-						for (ibranch=0; ibranch<nbranch_tree; ibranch++)
-					  fwrite(mycat+thisbranch++,sizeof(histories_data),1,file);
-						idummy=nbranch_tree*sizeof(histories_data);
-						fwrite(&idummy,sizeof(int),1,file);
-						} */
-				}
+				write_histories_block(file, mycat, ntrees, nbranch_all, &thistree);
 			}
 		}
 		else if (ThisTask == itask)
 		{
-			/* itask sends its data to collector */
-			commint[0] = nbranch_all;
-			commint[1] = ntrees;
-			MPI_Send(commint, 2, MPI_INT, collector, 0, MPI_COMM_WORLD);
-
-			if (nbranch_all)
+			/* itask sends its data to collector, one block per sub-box */
+			for (int isub = 0; isub < FRAG_NSUB; isub++)
 			{
-				MPI_Send(mycat, nbranch_all * sizeof(histories_data), MPI_CHAR, collector, 0, MPI_COMM_WORLD);
+				FRAG_BIND(isub);
+				mycat = (histories_data *)wheretoplace_mycat;
+
+				commint[0] = nbranch_sub[isub];
+				commint[1] = ntrees_sub[isub];
+				MPI_Send(commint, 2, MPI_INT, collector, 0, MPI_COMM_WORLD);
+
+				if (nbranch_sub[isub])
+					MPI_Send(mycat, nbranch_sub[isub] * sizeof(histories_data), MPI_CHAR, collector, 0, MPI_COMM_WORLD);
 			}
 		}
 	}
@@ -1242,6 +1343,9 @@ int write_histories(void)
 		printf("[%s] Task %d has written %d trees and %d branches on file %s\n", fdate(), ThisTask, ntrees_global, nbranch_global, filename);
 		fflush(stdout);
 	}
+
+	free(ntrees_sub);
+	free(nbranch_sub);
 
 	return 0;
 }

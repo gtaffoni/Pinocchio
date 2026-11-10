@@ -1102,6 +1102,86 @@ static double CumulativeNumberDensityAboveMass(double Mmin, double z)
   return result;
 }
 
+/* Fills the caller's subbox descriptor for the global sub-box index isub.
+   Under FRAG_OMP subbox is threadprivate, so each thread calls this once with
+   its own index (ThisTask*NFragThreads + thread_id) and from then on the whole
+   fragmentation code sees its own sub-box without any further change.
+   Requires frag_nbox[] and frag_sizeG to have been set by set_subboxes(). */
+void setup_subbox_geometry(int isub)
+{
+  subbox.nbox[_x_] = frag_nbox[_x_];
+  subbox.nbox[_y_] = frag_nbox[_y_];
+  subbox.nbox[_z_] = frag_nbox[_z_];
+
+  /* decode the sub-box index: x slowest, z fastest.  Identical to the
+     pre-existing decoding of ThisTask, which is what makes R ranks x T
+     threads land on exactly the same grid as (R*T) ranks x 1 thread. */
+  const int NN = subbox.nbox[_y_] * subbox.nbox[_z_];
+  subbox.mybox[_x_] = isub / NN;
+  const int NN1 = isub - subbox.mybox[_x_] * NN;
+  subbox.mybox[_y_] = NN1 / subbox.nbox[_z_];
+  subbox.mybox[_z_] = NN1 - subbox.mybox[_y_] * subbox.nbox[_z_];
+
+  subbox.Lgrid[_x_] = find_length(MyGrids[0].GSglobal[_x_], subbox.nbox[_x_], subbox.mybox[_x_]);
+  subbox.Lgrid[_y_] = find_length(MyGrids[0].GSglobal[_y_], subbox.nbox[_y_], subbox.mybox[_y_]);
+  subbox.Lgrid[_z_] = find_length(MyGrids[0].GSglobal[_z_], subbox.nbox[_z_], subbox.mybox[_z_]);
+
+  subbox.pbc[_x_] = (subbox.nbox[_x_] == 1);
+  subbox.pbc[_y_] = (subbox.nbox[_y_] == 1);
+  subbox.pbc[_z_] = (subbox.nbox[_z_] == 1);
+
+  /* the boundary layer can be as large as to nearly fill the whole box,
+     but the number of particles must be represented by an unsigned int */
+  int BB = (int)(params.BoundaryLayerFactor * frag_sizeG + 1);
+  subbox.safe[_x_] = (subbox.pbc[_x_] ? 0 : (BB > MyGrids[0].GSglobal[_x_] / 2 - subbox.Lgrid[_x_] / 2 - 1 ? MyGrids[0].GSglobal[_x_] / 2 - subbox.Lgrid[_x_] / 2 - 1 : BB));
+  subbox.safe[_y_] = (subbox.pbc[_y_] ? 0 : (BB > MyGrids[0].GSglobal[_y_] / 2 - subbox.Lgrid[_y_] / 2 - 1 ? MyGrids[0].GSglobal[_y_] / 2 - subbox.Lgrid[_y_] / 2 - 1 : BB));
+  subbox.safe[_z_] = (subbox.pbc[_z_] ? 0 : (BB > MyGrids[0].GSglobal[_z_] / 2 - subbox.Lgrid[_z_] / 2 - 1 ? MyGrids[0].GSglobal[_z_] / 2 - subbox.Lgrid[_z_] / 2 - 1 : BB));
+
+  subbox.Lgwbl[_x_] = subbox.Lgrid[_x_] + 2 * subbox.safe[_x_];
+  subbox.Lgwbl[_y_] = subbox.Lgrid[_y_] + 2 * subbox.safe[_y_];
+  subbox.Lgwbl[_z_] = subbox.Lgrid[_z_] + 2 * subbox.safe[_z_];
+  unsigned long long MySize = (unsigned long long)subbox.Lgwbl[_x_] * (unsigned long long)subbox.Lgwbl[_y_] * (unsigned long long)subbox.Lgwbl[_z_];
+  while (MySize > (unsigned long long)1 << 31)
+  {
+    subbox.safe[_x_] -= 1;
+    subbox.safe[_y_] -= 1;
+    subbox.safe[_z_] -= 1;
+    subbox.Lgwbl[_x_] = subbox.Lgrid[_x_] + 2 * subbox.safe[_x_];
+    subbox.Lgwbl[_y_] = subbox.Lgrid[_y_] + 2 * subbox.safe[_y_];
+    subbox.Lgwbl[_z_] = subbox.Lgrid[_z_] + 2 * subbox.safe[_z_];
+    MySize = (unsigned long long)subbox.Lgwbl[_x_] * (unsigned long long)subbox.Lgwbl[_y_] * (unsigned long long)subbox.Lgwbl[_z_];
+  }
+
+  subbox.start[_x_] = find_start(MyGrids[0].GSglobal[_x_], subbox.nbox[_x_], subbox.mybox[_x_]);
+  subbox.start[_y_] = find_start(MyGrids[0].GSglobal[_y_], subbox.nbox[_y_], subbox.mybox[_y_]);
+  subbox.start[_z_] = find_start(MyGrids[0].GSglobal[_z_], subbox.nbox[_z_], subbox.mybox[_z_]);
+
+  subbox.stabl[_x_] = subbox.start[_x_] - subbox.safe[_x_];
+  subbox.stabl[_y_] = subbox.start[_y_] - subbox.safe[_y_];
+  subbox.stabl[_z_] = subbox.start[_z_] - subbox.safe[_z_];
+
+  /*
+     Npart: total number of particles in the whole sub-volume
+     Ngood: total number of particles in the well reconstructed region
+     PredNpeaks: a guess of the maximum number of peaks in the subbox
+     Nalloc: number of particles for which memory has been allocated
+     Nstored: number of actually stored particles
+  */
+  subbox.Npart = subbox.Lgwbl[_x_] * subbox.Lgwbl[_y_] * subbox.Lgwbl[_z_];
+  subbox.Ngood = subbox.Lgrid[_x_] * subbox.Lgrid[_y_] * subbox.Lgrid[_z_];
+  /* the peak budget is per sub-box, so it scales down with the number of
+     sub-boxes carved out of one rank's share of the particles */
+  subbox.PredNpeaks = (int)(MyGrids[0].ParticlesPerTask / NFragThreads / 6 * params.PredPeakFactor);
+  subbox.Nstored = 0;
+  /* Nalloc is the MPI-wide minimum, identical for every sub-box; it is
+     computed once by organize_main_memory() and published in frag_Nalloc.
+     Restoring it here means a thread that (re)builds its descriptor does not
+     silently end up with Nalloc==0. */
+  subbox.Nalloc = frag_Nalloc;
+  /* this is the size of frag_map */
+  subbox.maplength = subbox.Npart / UINTLEN + (subbox.Npart % UINTLEN != 0);
+}
+
 /* division in sub-boxes */
 int set_subboxes()
 {
@@ -1109,6 +1189,9 @@ int set_subboxes()
   int i, j, k, i1 = 0, j1 = 0, k1 = 0, NN, NN1, N1, N2, N3;
   unsigned long long int surface, this, tt;
   double size, sizeG, cc;
+#ifdef FRAG_OMP
+  int frag_omp_geometry_only = 0;
+#endif
 
   /* mass of the largest halo expected in the box:
    solve n(>M, zlast) = 1 / Vbox */
@@ -1171,12 +1254,99 @@ int set_subboxes()
 
   /* finds the optimal number of sub-boxes to use for the fragmentation */
 
+  /* FRAG_OMP: the domain is cut into NTasks*NFragThreads sub-boxes in ONE
+     factorisation, and each rank takes NFragThreads of them.  Doing it
+     hierarchically (split by rank, then split each piece by thread) would
+     generally NOT give the same grid as a direct split into NSubTot pieces,
+     and the whole point of this design is that R ranks x T threads must be
+     byte-identical to (R*T) ranks x 1 thread.  With NFragThreads==1 this is
+     literally the pre-existing code. */
+#ifdef FRAG_OMP
+  NFragThreads = (params.FragThreads > 0 ? params.FragThreads : 1);
+
+  /* WORK IN PROGRESS GUARD.  What exists now: the decomposition into
+     NTasks*NFragThreads sub-boxes, one memory arena per sub-box, the
+     redistribution/sorting phase of fragment() as a loop over them (step 1),
+     the causal loop with the state machine that pauses every sub-box at the
+     same output (step 2), and the output functions, which treat each sub-box
+     as a virtual task and give it its own block of the catalog (step 3).
+
+     What is NOT in place is the PLC and the timeless snapshot:
+
+       PLC       the light cone rendez-vous happens at data-dependent instants
+                 INSIDE the causal loop, and its flush decision depends on
+                 plc.Nmax, which is still a rank-level budget; the final check
+                 and the reduce of plc.nz would run once per sub-box instead of
+                 once.  That is blocker B6 of the audit, and it is step 7.
+
+       SNAPSHOT  distribute_back() and write_timeless_snapshot() still serve
+                 the single bound sub-box.
+
+     Either would write a file that looks complete, and trusting a clean exit
+     code on a partial result is precisely how the FastFrag attempt stayed
+     alive while broken.
+
+     The three escape hatches stop before a given phase, and all of them
+     terminate with a failure status so that no partial catalog can be mistaken
+     for a complete one:
+       FRAG_OMP_GEOMETRY_ONLY    dump the decomposition and stop here
+       FRAG_OMP_DISTRIBUTE_ONLY  also the redistribution and sorting phase for
+                                 every sub-box, then stop in fragment() before
+                                 the causal loop
+       FRAG_OMP_WALK_ONLY        also the causal loop, writing nothing */
+  frag_omp_geometry_only = (getenv("FRAG_OMP_GEOMETRY_ONLY") != NULL);
+  const int frag_omp_distribute_only = (getenv("FRAG_OMP_DISTRIBUTE_ONLY") != NULL);
+  const int frag_omp_walk_only = (getenv("FRAG_OMP_WALK_ONLY") != NULL);
+  const int frag_omp_hatch = frag_omp_geometry_only || frag_omp_distribute_only ||
+                             frag_omp_walk_only;
+  (void)frag_omp_hatch; /* used only by the guards below, which are conditional */
+
+#ifdef PLC
+  if (NFragThreads > 1 && !frag_omp_hatch)
+  {
+    if (!ThisTask)
+    {
+      printf("ERROR: FragThreads=%d is not supported with PLC.\n", NFragThreads);
+      printf("       The light cone needs a rendez-vous inside the causal loop and a\n");
+      printf("       per-sub-box plc.Nmax, and has neither yet (blocker B6, step 7).\n");
+      printf("       Build without -DPLC, or use FragThreads 1, or one of the\n");
+      printf("       diagnostic hatches:\n");
+      printf("         FRAG_OMP_GEOMETRY_ONLY=1    sub-box geometry only\n");
+      printf("         FRAG_OMP_DISTRIBUTE_ONLY=1  also redistribution and sorting\n");
+      printf("         FRAG_OMP_WALK_ONLY=1        also the causal loop, no catalogs\n");
+    }
+    fflush(stdout);
+    return 1;
+  }
+#endif
+
+#ifdef SNAPSHOT
+  if (NFragThreads > 1 && !frag_omp_hatch && params.WriteTimelessSnapshot)
+  {
+    if (!ThisTask)
+    {
+      printf("ERROR: FragThreads=%d is not supported with WriteTimelessSnapshot.\n",
+             NFragThreads);
+      printf("       distribute_back() and write_timeless_snapshot() still serve the\n");
+      printf("       single bound sub-box, so the snapshot would hold 1/%d of the\n",
+             NFragThreads);
+      printf("       particles.  Set WriteTimelessSnapshot 0, or use FragThreads 1.\n");
+    }
+    fflush(stdout);
+    return 1;
+  }
+#endif
+#else
+  NFragThreads = 1;
+#endif
+  const int NSubTot = NTasks * NFragThreads;
+
   surface = MyGrids[0].Ntotal;
-  for (k = 1; k <= NTasks; k++)
-    for (j = 1; j <= NTasks / k; j++)
-      for (i = 1; i <= NTasks / k / j; i++)
+  for (k = 1; k <= NSubTot; k++)
+    for (j = 1; j <= NSubTot / k; j++)
+      for (i = 1; i <= NSubTot / k / j; i++)
         /* the three indices must be exact divisors of the three grid lengths */
-        if (i * j * k == NTasks)
+        if (i * j * k == NSubTot)
         {
           /* number of particles in the sub-box */
           N1 = find_length(MyGrids[0].GSglobal[_x_], i, 0);
@@ -1203,88 +1373,63 @@ int set_subboxes()
           }
         }
 
-  subbox.nbox[_x_] = i1;
-  subbox.nbox[_y_] = j1;
-  subbox.nbox[_z_] = k1;
-
-  /* mybox is the box assigned to the task */
-  NN = subbox.nbox[_y_] * subbox.nbox[_z_];
-  if (NN == 0)
+  if (j1 * k1 == 0)
   {
     printf("ERROR: I could not find a valid subbox subdivision\n");
-    printf("       subbox.nbox = [%d,%d,%d]\n", i1, j1, k1);
-    printf("       please try again with a different number of tasks\n");
+    printf("       nbox = [%d,%d,%d] for %d sub-boxes\n", i1, j1, k1, NSubTot);
+    printf("       please try again with a different number of tasks/threads\n");
     return 1;
   }
 
-  subbox.mybox[_x_] = ThisTask / NN;
-  NN1 = ThisTask - subbox.mybox[_x_] * NN;
-  subbox.mybox[_y_] = NN1 / subbox.nbox[_z_];
-  subbox.mybox[_z_] = NN1 - subbox.mybox[_y_] * subbox.nbox[_z_];
+  /* publish the factorisation and the Lagrangian size of the largest halo:
+     shared, every thread of the rank reads them to carve its own sub-box */
+  frag_nbox[_x_] = i1;
+  frag_nbox[_y_] = j1;
+  frag_nbox[_z_] = k1;
+  frag_sizeG = sizeG;
 
-  subbox.Lgrid[_x_] = find_length(MyGrids[0].GSglobal[_x_], subbox.nbox[_x_], subbox.mybox[_x_]);
-  subbox.Lgrid[_y_] = find_length(MyGrids[0].GSglobal[_y_], subbox.nbox[_y_], subbox.mybox[_y_]);
-  subbox.Lgrid[_z_] = find_length(MyGrids[0].GSglobal[_z_], subbox.nbox[_z_], subbox.mybox[_z_]);
+  /* the master sets up the first sub-box of this rank; under FRAG_OMP each
+     thread t will later call setup_subbox_geometry(ThisTask*NFragThreads+t)
+     on its own private descriptor */
+  setup_subbox_geometry(ThisTask * NFragThreads);
 
-  subbox.pbc[_x_] = (subbox.nbox[_x_] == 1);
-  subbox.pbc[_y_] = (subbox.nbox[_y_] == 1);
-  subbox.pbc[_z_] = (subbox.nbox[_z_] == 1);
-
-  /* #ifndef BL_GRANDISSIMA */
-
-  /*   subbox.safe[_x_] = (subbox.pbc[_x_] ? 0 : (find_length(MyGrids[0].GSglobal[_x_],subbox.nbox[_x_],0)-1)/2); */
-  /*   subbox.safe[_y_] = (subbox.pbc[_y_] ? 0 : (find_length(MyGrids[0].GSglobal[_y_],subbox.nbox[_y_],0)-1)/2); */
-  /*   subbox.safe[_z_] = (subbox.pbc[_z_] ? 0 : (find_length(MyGrids[0].GSglobal[_z_],subbox.nbox[_z_],0)-1)/2); */
-
-  /* #else */
-
-  /* the boundary layer can be as large as to nearly fill the whole box,
-     but the number of particles must be represented by an unsigned int */
-  int BB = (int)(params.BoundaryLayerFactor * sizeG + 1);
-  subbox.safe[_x_] = (subbox.pbc[_x_] ? 0 : (BB > MyGrids[0].GSglobal[_x_] / 2 - subbox.Lgrid[_x_] / 2 - 1 ? MyGrids[0].GSglobal[_x_] / 2 - subbox.Lgrid[_x_] / 2 - 1 : BB));
-  subbox.safe[_y_] = (subbox.pbc[_y_] ? 0 : (BB > MyGrids[0].GSglobal[_y_] / 2 - subbox.Lgrid[_y_] / 2 - 1 ? MyGrids[0].GSglobal[_y_] / 2 - subbox.Lgrid[_y_] / 2 - 1 : BB));
-  subbox.safe[_z_] = (subbox.pbc[_z_] ? 0 : (BB > MyGrids[0].GSglobal[_z_] / 2 - subbox.Lgrid[_z_] / 2 - 1 ? MyGrids[0].GSglobal[_z_] / 2 - subbox.Lgrid[_z_] / 2 - 1 : BB));
-
-  // #endif
-
-  subbox.Lgwbl[_x_] = subbox.Lgrid[_x_] + 2 * subbox.safe[_x_];
-  subbox.Lgwbl[_y_] = subbox.Lgrid[_y_] + 2 * subbox.safe[_y_];
-  subbox.Lgwbl[_z_] = subbox.Lgrid[_z_] + 2 * subbox.safe[_z_];
-  unsigned long long MySize = (long long)subbox.Lgwbl[_x_] * (long long)subbox.Lgwbl[_y_] * (long long)subbox.Lgwbl[_z_];
-  while (MySize > (unsigned long long)1 << 31)
+#ifdef FRAG_OMP
+  /* Dump the geometry of every sub-box this rank owns.  This is the check
+     that the decomposition really is equivalent: the lines printed by
+     R ranks x T threads must match, sub-box by sub-box, those printed by
+     (R*T) ranks x 1 thread.  Verifying this costs one short run and settles
+     the design before any of the threading machinery is written. */
   {
-    subbox.safe[_x_] -= 1;
-    subbox.safe[_y_] -= 1;
-    subbox.safe[_z_] -= 1;
-    subbox.Lgwbl[_x_] = subbox.Lgrid[_x_] + 2 * subbox.safe[_x_];
-    subbox.Lgwbl[_y_] = subbox.Lgrid[_y_] + 2 * subbox.safe[_y_];
-    subbox.Lgwbl[_z_] = subbox.Lgrid[_z_] + 2 * subbox.safe[_z_];
-    MySize = (unsigned long long)subbox.Lgwbl[_x_] * (unsigned long long)subbox.Lgwbl[_y_] * (unsigned long long)subbox.Lgwbl[_z_];
+    subbox_data saved = subbox;          /* thread 0 shares the master's copy */
+    for (int t = 0; t < NFragThreads; t++)
+    {
+      setup_subbox_geometry(ThisTask * NFragThreads + t);
+      printf("[FRAG_OMP geom] subbox %3d (task %d thread %d): nbox %d %d %d | "
+             "mybox %d %d %d | Lgrid %d %d %d | safe %d %d %d | "
+             "start %d %d %d | Npart %u Ngood %u\n",
+             ThisTask * NFragThreads + t, ThisTask, t,
+             subbox.nbox[_x_], subbox.nbox[_y_], subbox.nbox[_z_],
+             subbox.mybox[_x_], subbox.mybox[_y_], subbox.mybox[_z_],
+             subbox.Lgrid[_x_], subbox.Lgrid[_y_], subbox.Lgrid[_z_],
+             subbox.safe[_x_], subbox.safe[_y_], subbox.safe[_z_],
+             subbox.start[_x_], subbox.start[_y_], subbox.start[_z_],
+             subbox.Npart, subbox.Ngood);
+    }
+    fflush(stdout);
+    subbox = saved;                      /* restore this rank's first sub-box */
   }
 
-  subbox.start[_x_] = find_start(MyGrids[0].GSglobal[_x_], subbox.nbox[_x_], subbox.mybox[_x_]);
-  subbox.start[_y_] = find_start(MyGrids[0].GSglobal[_y_], subbox.nbox[_y_], subbox.mybox[_y_]);
-  subbox.start[_z_] = find_start(MyGrids[0].GSglobal[_z_], subbox.nbox[_z_], subbox.mybox[_z_]);
+  if (frag_omp_geometry_only)
+  {
+    if (!ThisTask)
+      printf("[FRAG_OMP geom] FRAG_OMP_GEOMETRY_ONLY set: decomposition dumped, stopping.\n");
+    fflush(stdout);
+    MPI_Barrier(MPI_COMM_WORLD);
+    MPI_Finalize();
+    exit(0);
+  }
+#endif
 
-  subbox.stabl[_x_] = subbox.start[_x_] - subbox.safe[_x_];
-  subbox.stabl[_y_] = subbox.start[_y_] - subbox.safe[_y_];
-  subbox.stabl[_z_] = subbox.start[_z_] - subbox.safe[_z_];
-
-  /*
-     Npart: total number of particles in the whole sub-volume
-     Ngood: total number of particles in the well reconstructed region
-     Npredpeaks: a guess of the maximum number of peaks in the subbox
-     Nalloc: number of particles for which memory has been allocated (set in organize_main_memory)
-     Nstored: number of actually stored particles
-  */
-
-  subbox.Npart = subbox.Lgwbl[_x_] * subbox.Lgwbl[_y_] * subbox.Lgwbl[_z_];
-  subbox.Ngood = subbox.Lgrid[_x_] * subbox.Lgrid[_y_] * subbox.Lgrid[_z_];
-  /* this is a prediction of the number of peaks that will be found */
-  subbox.PredNpeaks = (int)(MyGrids[0].ParticlesPerTask / 6 * params.PredPeakFactor);
-  subbox.Nstored = 0;
-  /* this is the size of frag_map*/
-  subbox.maplength = subbox.Npart / UINTLEN + (subbox.Npart % UINTLEN != 0);
   if ((subbox.Nalloc = organize_main_memory()) == 0)
   {
     fflush(stdout);
