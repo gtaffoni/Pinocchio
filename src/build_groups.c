@@ -42,6 +42,18 @@
 unsigned long long int particle_name;
 int good_particle;
 pos_data obj1, obj2;
+#ifdef FRAG_OMP
+/* STEP 6b.  These four are the per-PARTICLE scratch of the walk, not state of
+   the rank: obj1/obj2 are the two pos_data that the accretion and merging
+   logic fills for the candidate pair (set_obj/set_point, then update()), and
+   particle_name/good_particle identify the particle being examined.  Left
+   shared, one thread per sub-box would have two walks overwriting each
+   other's candidate between set_obj() and update() -- halos built from half
+   of one particle and half of another, with no crash to say so.  They were
+   invisible to the step-2 audit because that one looked for `static`, and
+   these are plain file-scope globals. */
+#pragma omp threadprivate(particle_name, good_particle, obj1, obj2)
+#endif
 
 void set_weight(pos_data *);
 
@@ -263,7 +275,15 @@ static void frag_precompute_weights(int nstored)
      precomputed, which is the only sub-box this call is about. */
   frag_weight_t *const w_loc = frag_weights;
 
-#pragma omp parallel
+  /* STEP 6b: when the causal loop runs one thread per sub-box, this call is
+     already inside a parallel region and must NOT open a nested one -- T
+     outer threads would ask for T teams each.  Each thread then precomputes
+     its own sub-box serially, and the wall time of the batch is that of ONE
+     sub-box, which is exactly what the pure-MPI reference spends.  The `if`
+     is on omp_in_parallel() rather than on a global max-active-levels: with
+     T==1 the sub-box loop opens no active region, so this one keeps all the
+     threads it has today and the T==1 timing is unchanged. */
+#pragma omp parallel if (!omp_in_parallel())
   {
     /* thread-private GSL accelerators -> no race on the shared global ACCEL[] */
     gsl_interp_accel *a1 = gsl_interp_accel_alloc();
@@ -465,7 +485,10 @@ int build_groups(int Npeaks, double zstop)
     for (i1 = 0; i1 < NCOUNTERS; i1++)
       counters[i1] = 0;
 
-    if (!ThisTask)
+    /* STEP 6b: one line per rank, not one per sub-box.  fdate() is NOT
+       thread-safe either -- it writes the global date_string through
+       ctime()'s own static buffer -- so no worker thread may reach it. */
+    if (!ThisTask && FRAG_ISUB == 0)
       printf("[%s] Starting the fragmentation process to redshift %7.4f\n", fdate(), zstop);
 
     /* nstep is the number of collapsed particles that will be
@@ -521,7 +544,7 @@ int build_groups(int Npeaks, double zstop)
   }
   else
   {
-    if (!ThisTask)
+    if (!ThisTask && FRAG_ISUB == 0)
       printf("[%s] Restarting the fragmentation process to redshift %7.4f\n", fdate(), zstop);
   }
 
@@ -1365,7 +1388,7 @@ through the PLC since last time */
        minimum of 1 forced on nstep_p above keeps the modulo from dividing by
        zero, but it would then print this_z*5 as a percentage, which runs well
        past 100.  Nothing to print rather than nonsense. */
-    if (!ThisTask && nstep >= 20 && !(this_z % nstep_p))
+    if (!ThisTask && FRAG_ISUB == 0 && nstep >= 20 && !(this_z % nstep_p))
       printf("[%s] *** %3d%% done, F = %6.2f,  z = %6.2f\n", fdate(),
              this_z / (nstep_p) * 5, frag[iz].Fmax,
              frag[iz].Fmax - 1.0);

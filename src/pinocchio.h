@@ -58,6 +58,7 @@
 #else
    #define omp_get_thread_num()  0
    #define omp_get_num_threads() 1
+   #define omp_in_parallel()     0
    /* without OpenMP there are no threads, so MPI_Wtime is as good a clock and
       calling it is unquestionably legal */
    #define omp_get_wtime()       MPI_Wtime()
@@ -908,6 +909,21 @@ void save_subbox_arena(int t);
 #define FRAG_SAVE(t) ((void)(t))
 #endif
 
+/* STEP 6b -- the condition under which the two walks over the sub-boxes (the
+   quick pass and the causal loop, both in fragment()) run one thread per
+   sub-box.  It is a single macro so the two loops can never disagree.
+
+   FRAG_INSTRUMENT forces them back to serial: the instrumentation keeps
+   rank-wide counters, records and z-slices in plain globals (fragi_ctr,
+   fragi_recs, fragi_z, ...), which T threads would corrupt, and the point of
+   an instrumented run is numbers one can trust.  Making them per-thread is a
+   job of its own and buys nothing for production. */
+#if defined(FRAG_OMP) && !defined(FRAG_INSTRUMENT)
+#define FRAG_WALK_PARALLEL (NFragThreads > 1)
+#else
+#define FRAG_WALK_PARALLEL 0
+#endif
+
 /* fragmentation parameters */
 extern double f_m, f_rm, espo, f_a, f_ra, f_200, sigmaD0;
 
@@ -1084,6 +1100,13 @@ int initialize_MassVariance();
 double OmegaMatter(double);
 double OmegaLambda(double);
 double Hubble(double);
+/* STEP 6b: a thread that will evaluate splines concurrently with others asks
+   for its own GSL accelerator set with cosmo_accel_thread_begin() and gives
+   it back with cosmo_accel_thread_end().  A thread that does neither keeps
+   using the shared ACCEL[], exactly as before.  See the block comment at the
+   top of cosmo.c for why this is needed at all. */
+int  cosmo_accel_thread_begin(void);
+void cosmo_accel_thread_end(void);
 double Ez(double);
 double Hubble_Gyr(double);
 double fomega(double, double);

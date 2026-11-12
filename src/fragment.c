@@ -877,30 +877,48 @@ int fragment()
       /* quick fragmentation is done in a shot, one sub-box at a time */
       tmp = MPI_Wtime();
 
-      for (int isub = 0; isub < FRAG_NSUB; isub++)
+      /* STEP 6b: one thread per sub-box.  See the twin loop below for why
+         the error has to travel out as a counter instead of a return, and
+         cosmo.c for the accelerator sets. */
+      int qerr = 0;
+#pragma omp parallel num_threads(NFragThreads) reduction(+ : qerr) \
+    if (FRAG_WALK_PARALLEL)
       {
-        FRAG_BIND(isub);
+        qerr += cosmo_accel_thread_begin();
 
-        /* quickly generates the group catalogue */
-        if (quick_build_groups(subbox.Npeaks))
-          return 1;
+#pragma omp for schedule(static, 1)
+        for (int isub = 0; isub < FRAG_NSUB; isub++)
+        {
+          FRAG_BIND(isub);
+
+          /* quickly generates the group catalogue */
+          if (quick_build_groups(subbox.Npeaks))
+            qerr++;
 
 #ifdef SNAPSHOT
-        /* Reset the zacc values written during quick_build_groups for THIS
-           sub-box.  The full fragmentation below recomputes halo memberships
-           and accretion times consistently.  The bound is frag_Nalloc, not
-           memory.frag_prods/sizeof(product_data): under FRAG_OMP the latter is
-           the sum over the T arenas while frag points at one of them, so
-           striding past the end would write through groups[], the maps and the
-           arenas that follow -- inside main_memory, hence invisible to ASan.
-           See the matching note in allocations.c. */
-        for (unsigned int i = 0; i < frag_Nalloc; i++)
-          frag[i].zacc = (PRODFLOAT)-1;
+          /* Reset the zacc values written during quick_build_groups for THIS
+             sub-box.  The full fragmentation below recomputes halo memberships
+             and accretion times consistently.  The bound is frag_Nalloc, not
+             memory.frag_prods/sizeof(product_data): under FRAG_OMP the latter is
+             the sum over the T arenas while frag points at one of them, so
+             striding past the end would write through groups[], the maps and the
+             arenas that follow -- inside main_memory, hence invisible to ASan.
+             See the matching note in allocations.c. */
+          for (unsigned int i = 0; i < frag_Nalloc; i++)
+            frag[i].zacc = (PRODFLOAT)-1;
 #endif
 
-        frag_dump_state(turn, "after-quick");
-        FRAG_SAVE(isub);
-      }
+          frag_dump_state(turn, "after-quick");
+          FRAG_SAVE(isub);
+        }
+
+        cosmo_accel_thread_end();
+      } /* omp parallel */
+
+      /* leave the master on a defined sub-box, whatever the schedule did */
+      FRAG_BIND(0);
+      if (qerr)
+        return 1;
 
       tmp = MPI_Wtime() - tmp;
       cputime.group += tmp;
@@ -1029,17 +1047,62 @@ int fragment()
         {
           int nleft = 0;
 
-          for (int isub = 0; isub < FRAG_NSUB; isub++)
-          {
-            /* non-zero reason: finished with this segment, or for good */
-            if (bg_state_of(isub)->pause_reason)
-              continue;
+          /* ---------------------------------------------------------------
+             STEP 6b -- the causal loop, one thread per sub-box.
 
-            FRAG_BIND(isub);
-            if (build_groups(subbox.Npeaks, ScaleDep.z[mysegment]))
-              return 1;
-            FRAG_SAVE(isub);
-          }
+             This is THE loop: at (R=4, T=8) it is the single largest item in
+             the gap against (R=32, T=1).  Every sub-box walks its own
+             particles through its own arena, so the iterations are
+             independent; what made them unsafe was shared state outside the
+             arena: obj1/obj2, particle_name and good_particle, plain
+             file-scope globals in build_groups.c that hold the per-particle
+             scratch of the walk.  The GSL accelerators (cosmo.c) are a
+             separate matter -- there a shared array costs contention, not
+             correctness -- but they are handed out per thread here for the
+             same reason this loop exists at all.
+
+             Three mechanical points:
+
+             - the error cannot be a `return` from inside the region, so it is
+               counted and acted on after the join.  A sub-box that fails does
+               not stop the others any more; the run still ends with 1.
+             - each thread takes its own accelerator set for the duration of
+               the region and gives it back at the end, rather than relying on
+               threadprivate data surviving between regions whose teams need
+               not have the same size.
+             - no MPI in here.  build_groups() with PLC=NO issues none: the
+               collective write and the final reduction were hoisted out in
+               step 6a, and MPI_Init_thread only asks for MPI_THREAD_FUNNELED
+               (pinocchio.c:37).  The collectives of this loop --
+               frag_write_due_outputs() and the MPI_Allreduce on nleft -- are
+               OUTSIDE the region, on the master, in the same order on every
+               rank.  Keep it that way.
+             --------------------------------------------------------------- */
+          int werr = 0;
+#pragma omp parallel num_threads(NFragThreads) reduction(+ : werr) \
+    if (FRAG_WALK_PARALLEL)
+          {
+            werr += cosmo_accel_thread_begin();
+
+#pragma omp for schedule(static, 1)
+            for (int isub = 0; isub < FRAG_NSUB; isub++)
+            {
+              /* non-zero reason: finished with this segment, or for good */
+              if (bg_state_of(isub)->pause_reason)
+                continue;
+
+              FRAG_BIND(isub);
+              if (build_groups(subbox.Npeaks, ScaleDep.z[mysegment]))
+                werr++;
+              FRAG_SAVE(isub);
+            }
+
+            cosmo_accel_thread_end();
+          } /* omp parallel */
+
+          FRAG_BIND(0);
+          if (werr)
+            return 1;
 
           if (frag_write_due_outputs(&iout_written))
             return 1;
