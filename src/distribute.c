@@ -32,7 +32,15 @@
 
 static product_data *comm_buffer;
 #ifndef CLASSIC_FRAGMENTATION
+/* Cursor into frag/frag_pos of the sub-box being filled.  Under FRAG_OMP the
+   local half of the redistribution runs on several sub-boxes at once, so each
+   thread needs its own; the value is then handed to the serial half in the
+   dist_carry, because threadprivate follows the THREAD and the serial half
+   runs on one thread for all the sub-boxes. */
 static unsigned long long frag_offset;
+#ifdef FRAG_OMP
+#pragma omp threadprivate(frag_offset)
+#endif
 #endif
 
 int intersection(int *, int *, int *);
@@ -329,12 +337,69 @@ static void peer_exchange(int partner, int send_first,
 }
 #endif /* !CLASSIC_FRAGMENTATION */
 
+#ifndef CLASSIC_FRAGMENTATION
+/* ---- The local half: keep_data(), no MPI.  See pinocchio.h, step 6a. ---- */
+int distribute_local(dist_carry *c)
+{
+  int my_fft_box[6];
+  double t0;
+
+  my_fft_box[0] = MyGrids[0].GSstart[_x_];
+  my_fft_box[1] = MyGrids[0].GSstart[_y_];
+  my_fft_box[2] = MyGrids[0].GSstart[_z_];
+  my_fft_box[3] = MyGrids[0].GSlocal[_x_];
+  my_fft_box[4] = MyGrids[0].GSlocal[_y_];
+  my_fft_box[5] = MyGrids[0].GSlocal[_z_];
+
+  /* keep_data() -> intersection() REWRITES these three, see pinocchio.h */
+  c->my_subbox[0] = subbox.stabl[_x_];
+  c->my_subbox[1] = subbox.stabl[_y_];
+  c->my_subbox[2] = subbox.stabl[_z_];
+  c->my_subbox[3] = subbox.Lgwbl[_x_];
+  c->my_subbox[4] = subbox.Lgwbl[_y_];
+  c->my_subbox[5] = subbox.Lgwbl[_z_];
+
+  /* these are the already stored particles */
+  frag_offset = subbox.Nneeded;
+
+  /* omp_get_wtime(), not MPI_Wtime(): this function runs on worker threads,
+     and under MPI_THREAD_FUNNELED only the thread that initialised MPI may
+     call into MPI -- MPI_Wtime() included, harmless as it is in practice. */
+  t0 = omp_get_wtime();
+  if (keep_data(my_fft_box, c->my_subbox))
+    return 1;
+  c->t_keep = omp_get_wtime() - t0;
+  c->offset = frag_offset;
+
+  return 0;
+}
+#endif
+
 int distribute_alltoall(void)
 {
 #ifdef CLASSIC_FRAGMENTATION
   if (!ThisTask)
     printf("ERROR: distribute_alltoall no longer supports CLASSIC_FRAGMENTATION\n");
   fflush(stdout);
+  return 1;
+#else
+  /* the two halves back to back: the single-sub-box path and the
+     non-FRAG_OMP build see exactly the original sequence of operations */
+  dist_carry c;
+
+  fflush(stdout);
+  MPI_Barrier(MPI_COMM_WORLD);
+
+  if (distribute_local(&c))
+    return 1;
+
+  return distribute_remote(&c);
+#endif
+}
+
+int distribute_remote(dist_carry *c)
+{
+#ifdef CLASSIC_FRAGMENTATION
   return 1;
 #else
   /* Distributes products from fft-space to sub-volumes.
@@ -382,24 +447,14 @@ int distribute_alltoall(void)
   my_fft_box[4] = MyGrids[0].GSlocal[_y_];
   my_fft_box[5] = MyGrids[0].GSlocal[_z_];
 
-  my_subbox[0] = subbox.stabl[_x_];
-  my_subbox[1] = subbox.stabl[_y_];
-  my_subbox[2] = subbox.stabl[_z_];
-  my_subbox[3] = subbox.Lgwbl[_x_];
-  my_subbox[4] = subbox.Lgwbl[_y_];
-  my_subbox[5] = subbox.Lgwbl[_z_];
+  /* AS NORMALISED by intersection() inside keep_data(): it is these values,
+     not subbox.stabl, that the Allgather below has to publish */
+  memcpy(my_subbox, c->my_subbox, 6 * sizeof(int));
 
-  fflush(stdout);
-  MPI_Barrier(MPI_COMM_WORLD);
-
-  frag_offset = subbox.Nneeded;
-
-  t_phase = MPI_Wtime();
-  if (keep_data(my_fft_box, my_subbox))
-    goto fail;
-
+  /* resume where the local half left the cursor */
+  frag_offset = c->offset;
   before_recv = frag_offset;
-  t_keep = MPI_Wtime() - t_phase;
+  t_keep = c->t_keep;
 
   /* ---- Gather all boxes ---- */
   t_phase = MPI_Wtime();

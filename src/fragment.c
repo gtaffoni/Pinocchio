@@ -59,9 +59,146 @@ typedef struct
   unsigned int Nneeded_max;        /* max over sub-boxes             */
   unsigned long long Npeaks;       /* sum over sub-boxes             */
   unsigned long long NgoodPeaks;   /* sum over sub-boxes             */
+  unsigned long long Npeaks_need;  /* max over sub-boxes of Npeaks+2 */
   double t_distr;                  /* sum over sub-boxes             */
   int fail_peaks;                  /* a sub-box exceeded PredNpeaks  */
 } frag_pass_totals;
+
+#ifdef FRAG_OMP
+static int frag_said_threads = 0;
+#endif
+
+/* Running totals of one redistribution pass, as the pure-MPI code reported
+   them for its single sub-box. */
+static void frag_account_distr(frag_pass_totals *tot)
+{
+  tot->Nstored += subbox.Nstored;
+  if (subbox.Nstored < tot->Nstored_min)
+    tot->Nstored_min = subbox.Nstored;
+  if (subbox.Nstored > tot->Nstored_max)
+    tot->Nstored_max = subbox.Nstored;
+  if (subbox.Nneeded > tot->Nneeded_max)
+    tot->Nneeded_max = subbox.Nneeded;
+}
+
+/* ONE redistribution of the products into the rank's sub-boxes -- step 6a.
+
+   Phase 1 is distribute_local() (keep_data), which makes no MPI call at all
+   and runs on all the sub-boxes at once: that is the whole point of the step,
+   because it is the half that grows when sub-boxes are traded for ranks.
+   Phase 2 is distribute_remote(), the half that communicates, kept serial and
+   in global sub-box order so that the sequence of collectives is the one R*T
+   ranks would produce and only this thread ever calls MPI (FUNNELED).
+
+   Splitting the loop in two does NOT change what lands in frag/frag_pos: the
+   appends of one sub-box keep their order (keep_data first, then the peers in
+   hypercube order), and nothing a sub-box does depends on another sub-box.
+
+   map_flag        what map_to_be_used must be during the pass;
+   reset_nneeded   whether the cursor restarts from zero (it does not on the
+                   second turn, which tops up what the first one stored);
+   do_sort         whether sort_and_organize() follows, as in the segment loop;
+   tot             running totals, or NULL where the caller keeps none. */
+static int frag_distribute_subboxes(int map_flag, int reset_nneeded, int do_sort,
+                                    frag_pass_totals *tot)
+{
+#if defined(USE_DISTRIBUTE_ALLTOALL) && !defined(CLASSIC_FRAGMENTATION)
+  dist_carry carry[FRAG_NSUB];
+  int err = 0;
+
+  /* the barrier each call used to do before keep_data */
+  fflush(stdout);
+  MPI_Barrier(MPI_COMM_WORLD);
+
+  double t_local = MPI_Wtime();
+
+#ifdef FRAG_OMP
+  /* Said once per run, on rank 0: it is the one line that tells whether the
+     local half really ran on several threads.  num_threads() overrides
+     OMP_NUM_THREADS, so the acceptance test, which pins OMP_NUM_THREADS=1 to
+     keep everything else deterministic, still exercises the parallel path. */
+  if (!ThisTask && !frag_said_threads)
+  {
+    frag_said_threads = 1;
+#pragma omp parallel num_threads(NFragThreads) if (NFragThreads > 1)
+    {
+      if (!omp_get_thread_num())
+        printf("[FRAG_OMP] redistribution: local half on %d thread(s), %d sub-box(es) per rank\n",
+               omp_get_num_threads(), FRAG_NSUB);
+    }
+    fflush(stdout);
+  }
+
+#pragma omp parallel for num_threads(NFragThreads) schedule(static, 1) \
+    reduction(+ : err) if (NFragThreads > 1)
+#endif
+  for (int isub = 0; isub < FRAG_NSUB; isub++)
+  {
+    FRAG_BIND(isub);
+    /* map_to_be_used is threadprivate: a worker thread does NOT inherit the
+       value the driving thread had, so it is set here, in the loop body. */
+    map_to_be_used = map_flag;
+    if (reset_nneeded)
+      subbox.Nneeded = 0;
+    err += (distribute_local(carry + isub) != 0);
+    FRAG_SAVE(isub);
+  }
+
+  if (err)
+    return 1;
+
+  /* The per-sub-box t_keep in the phase report is now the time of ONE THREAD,
+     which is not what the phase costs: with T threads running together each
+     one slows down a little and the sum over the sub-boxes grows while the
+     wall-clock falls.  This is the number that says what the local half cost. */
+  t_local = MPI_Wtime() - t_local;
+  if (!ThisTask)
+  {
+    double t_keep_sum = 0.0;
+    for (int isub = 0; isub < FRAG_NSUB; isub++)
+      t_keep_sum += carry[isub].t_keep;
+    printf("[FRAG_OMP] local half: %10.3f s wall-clock, %10.3f s summed over the %d sub-box(es)\n",
+           t_local, t_keep_sum, FRAG_NSUB);
+    fflush(stdout);
+  }
+
+  for (int isub = 0; isub < FRAG_NSUB; isub++)
+  {
+    FRAG_BIND(isub);
+    map_to_be_used = map_flag;
+    if (distribute_remote(carry + isub))
+      return 1;
+    if (do_sort)
+      sort_and_organize();
+    if (tot)
+      frag_account_distr(tot);
+    FRAG_SAVE(isub);
+  }
+#else
+  /* CLASSIC_FRAGMENTATION or the old hypercube distribute(): one call per
+     sub-box, exactly as before, nothing split and nothing parallel */
+  for (int isub = 0; isub < FRAG_NSUB; isub++)
+  {
+    FRAG_BIND(isub);
+    map_to_be_used = map_flag;
+    if (reset_nneeded)
+      subbox.Nneeded = 0;
+#ifdef USE_DISTRIBUTE_ALLTOALL
+    if (distribute_alltoall())
+#else
+    if (distribute())
+#endif
+      return 1;
+    if (do_sort)
+      sort_and_organize();
+    if (tot)
+      frag_account_distr(tot);
+    FRAG_SAVE(isub);
+  }
+#endif
+
+  return 0;
+}
 
 /* Per-sub-box state dump, keyed on the GLOBAL sub-box index so that a run
    with (R, T) can be compared line by line against one with (R*T, 1): at
@@ -385,7 +522,7 @@ int fragment()
   unsigned int nadd[2];
 #endif
   double BestPredPeakFactor;
-  unsigned long long mynadd[2], nadd_all[2];
+  unsigned long long mynadd[2], nadd_all[2], maxneed = 0;
   double tmp;
 
   if (frag_dump_subbox < 0)
@@ -487,37 +624,15 @@ int fragment()
     frag_pass_totals tot = {0};
     tot.Nstored_min = UINT_MAX;
 
-    /* distribution of products from the fft space to the subbox space,
-       one pass per sub-box; every rank is in the same pass at the same
-       time, so the collectives inside distribute stay in lockstep */
-    for (int isub = 0; isub < FRAG_NSUB; isub++)
-    {
-      FRAG_BIND(isub);
-
-      tmp = MPI_Wtime();
-
-      map_to_be_used = 0;
-      if (!turn)
-        subbox.Nneeded = 0;
-#ifdef USE_DISTRIBUTE_ALLTOALL
-      if (distribute_alltoall())
-#else
-      if (distribute())
-#endif
-        return 1;
-
-      tot.t_distr += MPI_Wtime() - tmp;
-
-      tot.Nstored += subbox.Nstored;
-      if (subbox.Nstored < tot.Nstored_min)
-        tot.Nstored_min = subbox.Nstored;
-      if (subbox.Nstored > tot.Nstored_max)
-        tot.Nstored_max = subbox.Nstored;
-      if (subbox.Nneeded > tot.Nneeded_max)
-        tot.Nneeded_max = subbox.Nneeded;
-
-      FRAG_SAVE(isub);
-    }
+    /* distribution of products from the fft space to the subbox space.
+       The time reported is the WALL-CLOCK of the whole pass, not the sum of
+       the per-sub-box times: with the local half running on all the sub-boxes
+       at once the two stop being the same number, and it is the wall-clock
+       that belongs in the Redistribution line of the summary. */
+    tmp = MPI_Wtime();
+    if (frag_distribute_subboxes(0, !turn, 0, &tot))
+      return 1;
+    tot.t_distr = MPI_Wtime() - tmp;
 
     tmp = tot.t_distr;
     cputime.distr += tmp;
@@ -670,6 +785,9 @@ int fragment()
       subbox.NgoodPeaks = ngood_sub;
       tot.Npeaks += (unsigned long long)subbox.Npeaks;
       tot.NgoodPeaks += (unsigned long long)subbox.NgoodPeaks;
+      /* what THIS sub-box would have needed: space for Npeaks+2 groups */
+      if ((unsigned long long)subbox.Npeaks + 2 > tot.Npeaks_need)
+        tot.Npeaks_need = (unsigned long long)subbox.Npeaks + 2;
 
       /* the number of peaks was supposed to be at most 1/10 of the number of
          particles (we need space for Npeaks+2 groups).  The verdict is recorded
@@ -700,6 +818,10 @@ int fragment()
     mynadd[1] = tot.Npeaks;
     MPI_Reduce(mynadd, nadd_all, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
 
+    /* worst case over ALL sub-boxes of the run, for the PredPeakFactor advice */
+    mynadd[0] = tot.Npeaks_need;
+    MPI_Reduce(mynadd, &maxneed, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
+
     if (!ThisTask)
     {
       printf("[%s] Task 0 found %d peaks, %d in the well resolved region. Total number of peaks: %llu\n",
@@ -714,8 +836,25 @@ int fragment()
 
     if (turn)
     {
-      /* Gives the minimal PredPeakFactor */
-      BestPredPeakFactor = (double)nadd_all[1] / (double)MyGrids[0].ParticlesPerTask * 6.0;
+      /* Gives the minimal PredPeakFactor.
+
+         The budget being advised on is PER SUB-BOX:
+             PredNpeaks = ParticlesPerTask / NFragThreads / 6 * PredPeakFactor
+         and the check above needs PredNpeaks >= Npeaks+2 in EVERY sub-box,
+         hence the MPI_MAX of Npeaks+2 and the factor NFragThreads*6.
+
+         NOTE (upstream defect, present with NFragThreads==1 as well): this
+         used to divide the MPI_SUM of the peaks over all ranks by ONE rank's
+         share of the particles, which overestimates the minimum by a factor
+         NTasks -- 3.00 instead of 0.38 on 8 tasks -- while at NTasks==1 it
+         returned the mean over the sub-boxes, which can fall just short of
+         the maximum the check actually enforces.
+
+         Rounded up to the printed precision so that the printed value is
+         itself usable as it stands. */
+      BestPredPeakFactor = (double)maxneed * (double)NFragThreads * 6.0 /
+                           (double)MyGrids[0].ParticlesPerTask;
+      BestPredPeakFactor = ceil(BestPredPeakFactor * 100.0) / 100.0;
     }
 
     if (turn && frag_distribute_only)
@@ -833,25 +972,12 @@ int fragment()
           if (!ThisTask)
             printf("[%s] Starting re-distribution of products\n", fdate());
 
-          /* One pass per sub-box, in global sub-box order, with the
-             collectives inside distribute() kept in that same order on every
-             rank -- the ordering argument is the one in pinocchio.h. */
-          for (int isub = 0; isub < FRAG_NSUB; isub++)
-          {
-            FRAG_BIND(isub);
-
-            map_to_be_used = 1;
-            subbox.Nneeded = 0;
-#ifdef USE_DISTRIBUTE_ALLTOALL
-            if (distribute_alltoall())
-#else
-            if (distribute())
-#endif
-              return 1;
-            sort_and_organize();
-
-            FRAG_SAVE(isub);
-          }
+          /* One pass over the sub-boxes, in global sub-box order, with the
+             collectives kept in that same order on every rank -- the ordering
+             argument is the one in pinocchio.h.  This is the call that runs
+             19 times out of 21 at 320^3, so it is the one step 6a is for. */
+          if (frag_distribute_subboxes(1, 1, 1, NULL))
+            return 1;
 
           tmp = MPI_Wtime() - tmp;
           cputime.distr += tmp;

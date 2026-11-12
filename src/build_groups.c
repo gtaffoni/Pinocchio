@@ -250,6 +250,19 @@ static void frag_precompute_weights(int nstored)
      threadprivate state it touches. */
   const product_data *const frag_loc = frag;
 
+  /* The SAME reason, for the WRITE target -- and this one actually bit.  Under
+     FRAG_OMP frag_weights is BG_STATE()->weights, i.e.
+     frag_arenas[frag_current_sub].bg.weights, and frag_current_sub is
+     threadprivate: a worker thread therefore writes into ANOTHER sub-box's
+     cache, which is NULL until that sub-box runs its own precompute.  With
+     OMP_NUM_THREADS>1 thread k faulted at k*(Nstored/T)*sizeof(frag_weight_t)
+     -- exactly the segmentation fault seen on gen10-01 on 11 November 2026 at
+     T=2, 4 and 8.  The acceptance test could not see it: it pins
+     OMP_NUM_THREADS=1, and then this region has one thread, the master, which
+     IS bound.  Hoisting the pointer puts every thread on the sub-box being
+     precomputed, which is the only sub-box this call is about. */
+  frag_weight_t *const w_loc = frag_weights;
+
 #pragma omp parallel
   {
     /* thread-private GSL accelerators -> no race on the shared global ACCEL[] */
@@ -269,27 +282,27 @@ static void frag_precompute_weights(int nstored)
 
       double Dz = frag_GrowingMode_ts(z, a1);
       if (!seg)
-        frag_weights[ind].w = (PRODFLOAT)(Dz / D_seg);
+        w_loc[ind].w = (PRODFLOAT)(Dz / D_seg);
       else
-        frag_weights[ind].w = (PRODFLOAT)((Dz - Dprev) / (D_seg - Dprev));
+        w_loc[ind].w = (PRODFLOAT)((Dz - Dprev) / (D_seg - Dprev));
 #ifdef TWO_LPT
       double D2z = frag_GrowingMode_2LPT_ts(z, a2);
       if (!seg)
-        frag_weights[ind].w2 = (PRODFLOAT)(D2z / D2_seg);
+        w_loc[ind].w2 = (PRODFLOAT)(D2z / D2_seg);
       else
-        frag_weights[ind].w2 = (PRODFLOAT)((D2z - D2prev) / (D2_seg - D2prev));
+        w_loc[ind].w2 = (PRODFLOAT)((D2z - D2prev) / (D2_seg - D2prev));
 #ifdef THREE_LPT
       double D31z = frag_GrowingMode_3LPT_1_ts(z, a31);
       double D32z = frag_GrowingMode_3LPT_2_ts(z, a32);
       if (!seg)
       {
-        frag_weights[ind].w31 = (PRODFLOAT)(D31z / D31_seg);
-        frag_weights[ind].w32 = (PRODFLOAT)(D32z / D32_seg);
+        w_loc[ind].w31 = (PRODFLOAT)(D31z / D31_seg);
+        w_loc[ind].w32 = (PRODFLOAT)(D32z / D32_seg);
       }
       else
       {
-        frag_weights[ind].w31 = (PRODFLOAT)((D31z - D31prev) / (D31_seg - D31prev));
-        frag_weights[ind].w32 = (PRODFLOAT)((D32z - D32prev) / (D32_seg - D32prev));
+        w_loc[ind].w31 = (PRODFLOAT)((D31z - D31prev) / (D31_seg - D31prev));
+        w_loc[ind].w32 = (PRODFLOAT)((D32z - D32prev) / (D32_seg - D32prev));
       }
 #endif
 #endif

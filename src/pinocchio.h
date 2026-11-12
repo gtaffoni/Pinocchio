@@ -58,6 +58,9 @@
 #else
    #define omp_get_thread_num()  0
    #define omp_get_num_threads() 1
+   /* without OpenMP there are no threads, so MPI_Wtime is as good a clock and
+      calling it is unquestionably legal */
+   #define omp_get_wtime()       MPI_Wtime()
 #endif // _OPENMP
 #ifdef USE_GPERFTOOLS
 #include <gperftools/profiler.h>
@@ -1136,6 +1139,51 @@ int compute_LPT_displacements(int, double);
 /* prototypes for functions defined in distribute.c */
 int distribute(void);
 int distribute_alltoall(void);
+
+/* ====================================================================
+   FRAG_OMP step 6a -- the redistribution split in two halves
+   ====================================================================
+
+   distribute_alltoall() is two very different things in one function:
+
+     distribute_local()   keep_data(): the products this rank already holds
+                          in its own slice of fft space are copied into the
+                          sub-box.  It touches NO MPI at all, and it is where
+                          the time goes as soon as T>1 -- at 320^3 on 8
+                          sub-boxes, 9.6 s summed over the 21 calls of
+                          (R=8,T=1) against 57.4 s over the 84 calls of
+                          (R=2,T=4), because a rank with fewer peers owns a
+                          larger slice of fft space and scans it once per
+                          sub-box.  Being MPI-free, it can run on all the
+                          sub-boxes of the rank at the same time.
+
+     distribute_remote()  everything that communicates: the Allgather of the
+                          geometries, the need-bitmaps, the Fmax filter and
+                          the hypercube exchange.  It stays strictly serial
+                          and in global sub-box order, so the sequence of
+                          collectives is the one R*T ranks would produce, and
+                          MPI_THREAD_FUNNELED is respected: only the thread
+                          that drives the loop ever calls MPI.
+
+   dist_carry is the hand-off, one per sub-box.  It carries my_subbox[]
+   because intersection() REWRITES the start coordinates of the sub-box it is
+   given: a belt that crosses the lower edge of the box has a negative start,
+   and intersection() wraps it by +GSglobal.  The original code published
+   those rewritten values with MPI_Allgather, because keep_data() had already
+   passed my_subbox through intersection() by then.  Rebuilding my_subbox from
+   subbox.stabl in the second half would publish the un-wrapped values and
+   change the routing, so the wrapped ones travel in the carry instead.
+
+   distribute_alltoall() remains as the two halves back to back, which is what
+   the single-sub-box path and the non-FRAG_OMP build keep calling. */
+typedef struct
+{
+  unsigned long long offset; /* frag_offset as the local half left it      */
+  int my_subbox[6];          /* normalised by intersection(): see above    */
+  double t_keep;             /* its own time, for the phase report         */
+} dist_carry;
+int distribute_local(dist_carry *);
+int distribute_remote(dist_carry *);
 int distribute_back(void);
 int my_distribute_back(void);
 int distribute_back_alltoall(void);
