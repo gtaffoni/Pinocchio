@@ -1140,6 +1140,37 @@ int intersection(int *fbox, int *sbox, int *ibox)
     fprintf(DBGFD, "        no intersections\n");
 #endif
 
+  /* THE precondition of the index arithmetic, checked where the boxes are
+     CREATED instead of assumed where they are consumed.  fft_space_index()
+     and subbox_space_index_at() drop a modulo per dimension on the strength
+     of it: every returned box must lie inside the global grid.
+
+     Cost: three compares per returned box, a few hundred times per run, next
+     to nothing -- as against 671 million cells per rank that no longer pay a
+     division.  It stays in production builds on purpose: an assert() would
+     vanish under -DNDEBUG one day and take the guarantee with it.
+
+     This also verifies, through the normalisation at the top of this
+     function, that -GSglobal < stabl < GSglobal: `sbox` arrives as the
+     sub-box {stabl, Lgwbl} and a stabl outside that range would still be
+     negative here. */
+  for (this = 0; this < Nint; this++)
+    for (int d = 0; d < 3; d++)
+    {
+      int lo = ibox[this * 6 + d], len = ibox[this * 6 + 3 + d];
+      ptrdiff_t G = MyGrids[0].GSglobal[d];
+      if (lo < 0 || (ptrdiff_t)lo + len > G || sbox[d] < 0 || (ptrdiff_t)sbox[d] >= G)
+      {
+        printf("ERROR on task %d: intersection() produced a box outside the grid: "
+               "d=%d start=%d length=%d sbox=%d GSglobal=%td\n",
+               ThisTask, d, lo, len, sbox[d], G);
+        printf("       The index arithmetic of the redistribution relies on\n");
+        printf("       0 <= start and start+length <= GSglobal and 0 <= sbox < GSglobal.\n");
+        fflush(stdout);
+        MPI_Abort(MPI_COMM_WORLD, 1);
+      }
+    }
+
   return Nint;
 }
 
@@ -1454,10 +1485,43 @@ unsigned int fft_space_index(unsigned int pos, int *box)
 
   INDEX_TO_COORD(pos, ip, jp, kp, (box + 3));
 
-  return COORD_TO_INDEX((ip + box[0]) % MyGrids[0].GSglobal[_x_] - MyGrids[0].GSstart[_x_],
-                        (jp + box[1]) % MyGrids[0].GSglobal[_y_] - MyGrids[0].GSstart[_y_],
-                        (kp + box[2]) % MyGrids[0].GSglobal[_z_] - MyGrids[0].GSstart[_z_],
-                        MyGrids[0].GSlocal);
+  /* The three `% GSglobal` that used to sit here were the IDENTITY, and cost
+     three 64-bit integer divisions per cell -- 24 cycles each on Skylake --
+     on 671 million cells per rank per run at 320^3 on (R=4,T=8).
+
+     Why they are the identity: intersection() (this file) returns only boxes
+     with 0 <= box[d] and box[d] + box[d+3] <= GSglobal[d], so ip < box[3]
+     gives ip + box[0] < GSglobal[_x_] and the modulo has nothing to do.  The
+     precondition is now CHECKED where it is created, at the end of
+     intersection(), not assumed where it is consumed.
+
+     The (ptrdiff_t) casts are not decoration.  `ip` is unsigned int and
+     `box[]` is int, so without them `(ip + box[0]) - GSstart[_x_]` would be
+     evaluated in unsigned int and wrap; here GSstart is a ptrdiff_t and would
+     force the promotion anyway, but subbox_space_index_at() has no such luck
+     and the two must read alike. */
+  ptrdiff_t fx = (ptrdiff_t)ip + box[0] - MyGrids[0].GSstart[_x_];
+  ptrdiff_t fy = (ptrdiff_t)jp + box[1] - MyGrids[0].GSstart[_y_];
+  ptrdiff_t fz = (ptrdiff_t)kp + box[2] - MyGrids[0].GSstart[_z_];
+
+#ifdef FRAG_CHECK_INDEX
+  {
+    unsigned int was = COORD_TO_INDEX((ip + box[0]) % MyGrids[0].GSglobal[_x_] - MyGrids[0].GSstart[_x_],
+                                      (jp + box[1]) % MyGrids[0].GSglobal[_y_] - MyGrids[0].GSstart[_y_],
+                                      (kp + box[2]) % MyGrids[0].GSglobal[_z_] - MyGrids[0].GSstart[_z_],
+                                      MyGrids[0].GSlocal);
+    unsigned int now = (unsigned int)COORD_TO_INDEX(fx, fy, fz, MyGrids[0].GSlocal);
+    if (was != now)
+    {
+      printf("ERROR task %d: fft_space_index mismatch pos=%u box=(%d,%d,%d %d,%d,%d) old=%u new=%u\n",
+             ThisTask, pos, box[0], box[1], box[2], box[3], box[4], box[5], was, now);
+      fflush(stdout);
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+  }
+#endif
+
+  return (unsigned int)COORD_TO_INDEX(fx, fy, fz, MyGrids[0].GSlocal);
 }
 
 /* The same index, with the sub-box geometry passed IN instead of read from
@@ -1473,10 +1537,67 @@ static unsigned int subbox_space_index_at(unsigned int pos, const int *box,
 
   INDEX_TO_COORD(pos, ip, jp, kp, (box + 3)); /* coords within the intersection */
 
-  return COORD_TO_INDEX(((ip + box[_x_]) % MyGrids[0].GSglobal[_x_] - stabl[_x_] + MyGrids[0].GSglobal[_x_]) % MyGrids[0].GSglobal[_x_],
-                        ((jp + box[_y_]) % MyGrids[0].GSglobal[_y_] - stabl[_y_] + MyGrids[0].GSglobal[_y_]) % MyGrids[0].GSglobal[_y_],
-                        ((kp + box[_z_]) % MyGrids[0].GSglobal[_z_] - stabl[_z_] + MyGrids[0].GSglobal[_z_]) % MyGrids[0].GSglobal[_z_],
-                        Lgwbl);
+  /* SIX 64-bit modulos per cell became none, in two independent steps.
+
+     (1) The INNER `% GSglobal` is the identity, by the precondition that
+     intersection() now checks: ip + box[_x_] < GSglobal[_x_].
+
+     (2) The OUTER one is a modulo of a value that cannot be far out of range.
+     With v = ip + box[_x_] in [0, G) and |stabl| < G -- the second half of
+     what intersection() checks -- t = v - stabl + G lies in [0, 3G), and over
+     that interval two conditional subtractions ARE the modulo, exactly, for
+     every value.  Two compares instead of 24 cycles.
+
+     Note what this deliberately does NOT assume.  A tempting alternative is
+     one constant offset per intersection box, on the grounds that
+     intersection() splits at the periodic seam; it does not split at the seam
+     of THIS mapping, and boxes whose image wraps inside them do occur -- e.g.
+     box[1]=0, len=83, stabl=45, G=128, where the offset would be 83 and
+     83+83 > 128.  Checked and found: 40 such boxes over three of seven
+     configurations at 64^3 and 128^3.  Conditional subtraction has no such
+     hole: it is exact for any t in [0, 3G).
+
+     The (ptrdiff_t) cast is load-bearing here.  `ip` is unsigned int and
+     `box[]`/`stabl[]` are int: without it the subtraction is evaluated in
+     unsigned int and wraps whenever stabl > ip + box[_x_], which happens on
+     the wrapped segment of every sub-box with positive stabl, i.e. in
+     production -- and since 2^32 mod 320 = 256, what comes out is a wrong
+     index, not merely a different one. */
+  const ptrdiff_t gx = MyGrids[0].GSglobal[_x_];
+  const ptrdiff_t gy = MyGrids[0].GSglobal[_y_];
+  const ptrdiff_t gz = MyGrids[0].GSglobal[_z_];
+
+  ptrdiff_t sx = (ptrdiff_t)ip + box[_x_] - stabl[_x_] + gx;
+  ptrdiff_t sy = (ptrdiff_t)jp + box[_y_] - stabl[_y_] + gy;
+  ptrdiff_t sz = (ptrdiff_t)kp + box[_z_] - stabl[_z_] + gz;
+
+  if (sx >= gx) sx -= gx;
+  if (sx >= gx) sx -= gx;
+  if (sy >= gy) sy -= gy;
+  if (sy >= gy) sy -= gy;
+  if (sz >= gz) sz -= gz;
+  if (sz >= gz) sz -= gz;
+
+#ifdef FRAG_CHECK_INDEX
+  {
+    unsigned int was = COORD_TO_INDEX(((ip + box[_x_]) % gx - stabl[_x_] + gx) % gx,
+                                      ((jp + box[_y_]) % gy - stabl[_y_] + gy) % gy,
+                                      ((kp + box[_z_]) % gz - stabl[_z_] + gz) % gz,
+                                      Lgwbl);
+    unsigned int now = (unsigned int)COORD_TO_INDEX(sx, sy, sz, Lgwbl);
+    if (was != now)
+    {
+      printf("ERROR task %d: subbox_space_index mismatch pos=%u box=(%d,%d,%d %d,%d,%d) "
+             "stabl=(%d,%d,%d) old=%u new=%u\n",
+             ThisTask, pos, box[0], box[1], box[2], box[3], box[4], box[5],
+             stabl[_x_], stabl[_y_], stabl[_z_], was, now);
+      fflush(stdout);
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+  }
+#endif
+
+  return (unsigned int)COORD_TO_INDEX(sx, sy, sz, Lgwbl);
 }
 
 unsigned int subbox_space_index(unsigned int pos, int *box)

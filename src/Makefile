@@ -236,6 +236,20 @@ ifeq ($(FRAG_OMP), YES)
 OPTIONS += -DFRAG_OMP
 endif
 
+ifeq ($(CHECK_INDEX), YES)
+# -----------------------------------------------
+# - Verification build for the index arithmetic of the redistribution.
+#   fft_space_index() and subbox_space_index() drop three modulos that are
+#   provably the identity and replace three more with conditional
+#   subtractions; with this option both functions ALSO evaluate the old
+#   formulas and abort on the first disagreement, so one run on the real
+#   geometry proves the rewrite instead of merely not contradicting it.
+#   Costs a lot of time (it puts the divisions back, twice), produces the
+#   same results, and is not for production.
+#   Enable with:  make CHECK_INDEX=YES ...
+OPTIONS += -DFRAG_CHECK_INDEX
+endif
+
 #######################################################
 
 ########## Preprocessor Definitions end ########## 

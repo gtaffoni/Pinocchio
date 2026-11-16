@@ -680,8 +680,9 @@ int fragment()
     if (!ThisTask && !said_code)
     {
       said_code = 1;
-      printf("[%s] [FRAG_OMP] code: 20261116 word-wise distmap loops,"
-             " parallel sub-box sorts, parallel peaks loop\n",
+      printf("[%s] [FRAG_OMP] code: 20261116b word-wise distmap loops,"
+             " parallel sub-box sorts, parallel peaks loop,"
+             " division-free index arithmetic\n",
              fdate());
       fflush(stdout);
     }
