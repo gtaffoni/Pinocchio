@@ -672,11 +672,16 @@ int fragment()
        independent of the number of segments and of FRAG_OMP: the sort line
        only appears when do_sort is used, which needs more than one segment,
        and a run with a single output would otherwise look like the previous
-       tree.  run_anchor.sh and compare_trees.sh key off this. */
+       tree.  run_anchor.sh and compare_trees.sh read the TAG after "code:",
+       which is why it starts with a date and has to be bumped by whoever
+       changes this part: two generations that print the same tag cannot be
+       told apart, and compare_trees.sh compares the two trees' tags to tell
+       whether a comparison means anything. */
     if (!ThisTask && !said_code)
     {
       said_code = 1;
-      printf("[%s] [FRAG_OMP] code: word-wise distmap loops + per-sub-box parallel sorts (20261115b)\n",
+      printf("[%s] [FRAG_OMP] code: 20261116 word-wise distmap loops,"
+             " parallel sub-box sorts, parallel peaks loop\n",
              fdate());
       fflush(stdout);
     }
@@ -889,8 +894,44 @@ int fragment()
 
     /* Second per-sub-box phase: fold the update map into the loaded-particle
        map, sort by collapse time, count the peaks and clear the group arrays.
-       All of this is arena-local; the reductions that follow are not, so they
-       sit outside the loop exactly as they sit outside the ranks in MPI. */
+       One thread per sub-box, for the same reason as the sorts before it: it
+       is all arena-local -- frag, frag_pos, indices, sorted_pos, pos_index,
+       frag_map, group_ID, linking_list, groups, wheretoplace_mycat and subbox
+       are threadprivate and bound by FRAG_BIND -- and there is no MPI inside.
+       count_peaks() writes nothing outside the arena: it reads frag,
+       frag_pos, indices and subbox, and find_location() reads pos_index.
+       The reductions that follow the loop are rank-wide and stay outside it,
+       exactly as they sit outside the ranks in MPI.
+
+       Measured at 320^3 on gen10 (16 November): this loop plus what else is
+       not timed inside fragment() cost 2.65 s at (R=32,T=1) against 9.73 s at
+       (R=4,T=8) -- the largest single term of the 13.2 s that still separated
+       the two.
+
+       The four rank-wide accumulators cannot go in a reduction clause as they
+       stand (they are members of a struct), and two of them are not sums: so
+       the sums go through plain locals and the max and the OR are folded after
+       the loop, which also makes the result independent of the schedule.
+
+       Serial when DEBUG is defined: write_map() and the peaks.dat of
+       count_peaks() write FIXED file names, which T threads would open at
+       once.  They were already overwriting each other once per sub-box, but a
+       race is worse than an overwrite. */
+    {
+      double t_loop = MPI_Wtime();
+      unsigned long long acc_np = 0, acc_ng = 0;
+      unsigned long long need[FRAG_NSUB];
+      int fail[FRAG_NSUB];
+      double t_sort[FRAG_NSUB];
+
+      for (int isub = 0; isub < FRAG_NSUB; isub++)
+        t_sort[isub] = 0.0;
+
+      frag_sort_quiet = 1;
+#if defined(FRAG_OMP) && !defined(CLASSIC_FRAGMENTATION) && !defined(DEBUG)
+#pragma omp parallel for num_threads(NFragThreads) schedule(static, 1) \
+    reduction(+ : acc_np, acc_ng) if (NFragThreads > 1)
+#endif
     for (int isub = 0; isub < FRAG_NSUB; isub++)
     {
       int ngood_sub;
@@ -911,7 +952,13 @@ int fragment()
 #endif
 
     /* this part sorts particles and reorganizes index arrays */
+#if defined(_OPENMP)
+    t_sort[isub] = omp_get_wtime();
+#endif
     sort_and_organize();
+#if defined(_OPENMP)
+    t_sort[isub] = omp_get_wtime() - t_sort[isub];
+#endif
 #else
 
     /* sorting of particles according to their collapse time */
@@ -943,23 +990,22 @@ int fragment()
       /* counts the number of peaks in the sub-volume to know the number of groups */
       subbox.Npeaks = count_peaks(&ngood_sub);
       subbox.NgoodPeaks = ngood_sub;
-      tot.Npeaks += (unsigned long long)subbox.Npeaks;
-      tot.NgoodPeaks += (unsigned long long)subbox.NgoodPeaks;
+      acc_np += (unsigned long long)subbox.Npeaks;
+      acc_ng += (unsigned long long)subbox.NgoodPeaks;
       /* what THIS sub-box would have needed: space for Npeaks+2 groups */
-      if ((unsigned long long)subbox.Npeaks + 2 > tot.Npeaks_need)
-        tot.Npeaks_need = (unsigned long long)subbox.Npeaks + 2;
+      need[isub] = (unsigned long long)subbox.Npeaks + 2;
 
       /* the number of peaks was supposed to be at most 1/10 of the number of
          particles (we need space for Npeaks+2 groups).  The verdict is recorded
          and acted upon AFTER the reduction below: returning from inside the loop
-         would leave the other ranks waiting in MPI_Reduce. */
-      if (subbox.Npeaks + 2 > (int)subbox.PredNpeaks)
-      {
-        printf("ERROR on task %d, sub-box %d: the number of peaks %d exceeds the predicted one (%d)\n",
+         would leave the other ranks waiting in MPI_Reduce.  One printf, not
+         two, so that two sub-boxes failing together cannot interleave their
+         lines. */
+      fail[isub] = (subbox.Npeaks + 2 > (int)subbox.PredNpeaks);
+      if (fail[isub])
+        printf("ERROR on task %d, sub-box %d: the number of peaks %d exceeds the predicted one (%d)\n"
+               "      Please increase PredPeakFactor and restart\n",
                ThisTask, ThisTask * FRAG_NSUB + isub, subbox.Npeaks, subbox.PredNpeaks);
-        printf("      Please increase PredPeakFactor and restart\n");
-        tot.fail_peaks = 1;
-      }
 
       /* sets arrays to zero */
       memset(group_ID, 0, subbox.Nalloc * sizeof(int));
@@ -972,6 +1018,46 @@ int fragment()
 
       frag_dump_state(turn, "after-peaks");
       FRAG_SAVE(isub);
+    }
+      frag_sort_quiet = 0;
+
+      /* the master comes out bound to whichever sub-box it ran; the loop used
+         to leave the LAST one bound */
+      FRAG_BIND(FRAG_NSUB - 1);
+
+      tot.Npeaks += acc_np;
+      tot.NgoodPeaks += acc_ng;
+      for (int isub = 0; isub < FRAG_NSUB; isub++)
+      {
+        if (need[isub] > tot.Npeaks_need)
+          tot.Npeaks_need = need[isub];
+        if (fail[isub])
+          tot.fail_peaks = 1;
+      }
+
+      /* cputime.sort gets the sort's share of the CRITICAL PATH, i.e. the
+         longest of the T sorts, which is what this loop waits for.  With
+         FRAG_NSUB==1 that is the one sort's own time, so the non-FRAG_OMP
+         build keeps exactly the accounting it had.  The sum is printed beside
+         it and accumulated nowhere. */
+      t_loop = MPI_Wtime() - t_loop;
+      {
+        double t_max = 0.0, t_sum = 0.0;
+        for (int isub = 0; isub < FRAG_NSUB; isub++)
+        {
+          t_sum += t_sort[isub];
+          if (t_sort[isub] > t_max)
+            t_max = t_sort[isub];
+        }
+        cputime.sort += t_max;
+        if (!ThisTask)
+        {
+          printf("[FRAG_OMP] peaks loop: %10.3f s wall-clock, of which sort %7.3f s on the"
+                 " longest of the %d sub-box(es), %7.3f s summed\n",
+                 t_loop, t_max, FRAG_NSUB, t_sum);
+          fflush(stdout);
+        }
+      }
     }
 
     mynadd[0] = tot.NgoodPeaks;
