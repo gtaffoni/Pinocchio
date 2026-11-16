@@ -68,6 +68,21 @@ typedef struct
 static int frag_said_threads = 0;
 #endif
 
+/* Set around the parallel sort loop in frag_distribute_subboxes(), read by
+   sort_and_organize() at the bottom of this file.  When it is up,
+   sort_and_organize() does not time itself, does not touch cputime.sort and
+   does not print: the caller owns all three, because inside the region
+   fdate() has one static buffer for every thread, cputime.sort would be a
+   race, the eight pairs of messages would interleave, and MPI_Wtime() would
+   be called from a worker thread under MPI_THREAD_FUNNELED.
+
+   It is a plain int, not threadprivate: it is written OUTSIDE the region and
+   only read inside, so every thread reads the same settled value.  The
+   caller passes nothing instead because sort_and_organize() is declared in
+   two headers and called from the main body too; changing its signature to
+   carry one bool would be a wider change than this. */
+static int frag_sort_quiet = 0;
+
 /* Running totals of one redistribution pass, as the pure-MPI code reported
    them for its single sub-box. */
 static void frag_account_distr(frag_pass_totals *tot)
@@ -168,11 +183,77 @@ static int frag_distribute_subboxes(int map_flag, int reset_nneeded, int do_sort
     map_to_be_used = map_flag;
     if (distribute_remote(carry + isub))
       return 1;
-    if (do_sort)
-      sort_and_organize();
     if (tot)
       frag_account_distr(tot);
     FRAG_SAVE(isub);
+  }
+
+  /* The sorts, OUT of the loop above and one thread per sub-box.
+
+     They were inside it only because that is where the pure-MPI code has
+     them, one per rank.  They do not belong there: sort_and_organize() is
+     arena-local -- frag, frag_pos, indices, indicesY, sorted_pos, pos_index
+     and subbox are all threadprivate and bound by FRAG_BIND -- and it
+     contains no MPI, so there is nothing that forces it to wait for the
+     sub-box before it.  Left in the serial loop it cost 11.7 of the 56.5 s of
+     Redistribution at 320^3 on (R=4,T=8), with seven threads idle.
+
+     frag_account_distr() stays in the loop above: it reads subbox.Nstored and
+     subbox.Nneeded, which the sort does not change, so the running totals are
+     the same as before -- and it accumulates into a single `tot`, which in a
+     parallel region would need a reduction for no gain.
+
+     Memory: with buf_idx == NULL the radix sort allocates its own scratch,
+     N ints, and frees it.  T sub-boxes sorting together means T of those
+     alive at once instead of one. */
+  if (do_sort)
+  {
+    double t_wall = MPI_Wtime();
+    double t_each[FRAG_NSUB];
+
+    frag_sort_quiet = 1;
+#ifdef FRAG_OMP
+#pragma omp parallel for num_threads(NFragThreads) schedule(static, 1) \
+    if (NFragThreads > 1)
+#endif
+    for (int isub = 0; isub < FRAG_NSUB; isub++)
+    {
+      FRAG_BIND(isub);
+#if defined(_OPENMP)
+      t_each[isub] = omp_get_wtime();
+#else
+      t_each[isub] = 0.0;
+#endif
+      sort_and_organize();
+#if defined(_OPENMP)
+      t_each[isub] = omp_get_wtime() - t_each[isub];
+#endif
+      FRAG_SAVE(isub);
+    }
+    frag_sort_quiet = 0;
+
+    /* The master thread comes out of the region bound to whichever sub-box it
+       ran, and before this change the function always returned with the LAST
+       sub-box bound.  Restore that, so that nothing downstream can depend on
+       a binding that silently changed. */
+    FRAG_BIND(FRAG_NSUB - 1);
+
+    /* cputime.sort gets the WALL CLOCK of the whole loop, which is what the
+       phase costs.  The sum over the sub-boxes -- thread time, T times
+       larger -- is printed beside it and not accumulated anywhere, so that
+       the final table cannot be misread the way the per-sub-box keep_data
+       numbers were. */
+    t_wall = MPI_Wtime() - t_wall;
+    cputime.sort += t_wall;
+    if (!ThisTask)
+    {
+      double t_sum = 0.0;
+      for (int isub = 0; isub < FRAG_NSUB; isub++)
+        t_sum += t_each[isub];
+      printf("[FRAG_OMP] sort: %10.3f s wall-clock, %10.3f s summed over the %d sub-box(es)\n",
+             t_wall, t_sum, FRAG_NSUB);
+      fflush(stdout);
+    }
   }
 #else
   /* CLASSIC_FRAGMENTATION or the old hypercube distribute(): one call per
@@ -538,6 +619,85 @@ int fragment()
 #ifdef PLC
   cputime.plc = cputime.plc_span = 0.0;
   cputime.plc_sync = cputime.plc_io = cputime.plc_check = cputime.plc_final = 0.0;
+#endif
+
+#ifndef CLASSIC_FRAGMENTATION
+  /* The Fmax bitmap, built here and only here: every pass of the
+     redistribution consults it and nobody writes products[].Fmax or
+     outputs.Flast once fmax is over.  It is inside the Fragmentation timer on
+     purpose -- it is work this phase does -- and its cost is printed so that
+     it can be weighed against what it saves. */
+  {
+    /* FRAG_OMP_NO_FMAXMAP: run without the bitmap.  Two uses, both needed.
+       It exercises the fallback branch of update_distmap(), which otherwise
+       never runs -- the bitmap is never absent -- and so would never be
+       tested.  And it gives the A/B of the bitmap itself inside ONE binary,
+       which is the only honest way to measure what it is worth: rebuilding
+       without the patch changes other things too. */
+    static int no_fmaxmap = -1;
+    static int said_code = 0;
+
+    if (no_fmaxmap < 0)
+    {
+      /* "0" and the empty string mean OFF: a hatch that cannot be turned off
+         by setting it to zero is a trap for whoever reads the script. */
+      const char *e = getenv("FRAG_OMP_NO_FMAXMAP");
+      no_fmaxmap = (e != NULL && *e != '\0' && strcmp(e, "0") != 0);
+
+      /* The hatch is a measuring instrument.  If it reaches some ranks and
+         not others -- the usual cause is a launcher that does not forward the
+         environment, see the -x list in accept/config.sh -- the run mixes the
+         two code paths and the timings mean nothing, while the catalogs stay
+         identical and hide it.  Better to stop than to hand over a number
+         nobody can interpret.  Collective: every rank runs this block, once
+         per run. */
+      {
+        int lo, hi;
+        MPI_Allreduce(&no_fmaxmap, &lo, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(&no_fmaxmap, &hi, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if (lo != hi)
+        {
+          if (!ThisTask)
+            printf("ERROR: FRAG_OMP_NO_FMAXMAP is set on some ranks and not on others.\n"
+                   "       The run would mix the two code paths and the A/B would be\n"
+                   "       meaningless.  Give it to every rank or to none (with mpirun,\n"
+                   "       the variable must be in the -x list of launch()).\n");
+          fflush(stdout);
+          return 1;
+        }
+      }
+    }
+
+    /* One line per run that says WHICH generation of this code is running,
+       independent of the number of segments and of FRAG_OMP: the sort line
+       only appears when do_sort is used, which needs more than one segment,
+       and a run with a single output would otherwise look like the previous
+       tree.  run_anchor.sh and compare_trees.sh key off this. */
+    if (!ThisTask && !said_code)
+    {
+      said_code = 1;
+      printf("[%s] [FRAG_OMP] code: word-wise distmap loops + per-sub-box parallel sorts (20261115b)\n",
+             fdate());
+      fflush(stdout);
+    }
+
+    if (no_fmaxmap)
+    {
+      fmaxmap_free(); /* so that a second call cannot find one in place */
+      if (!ThisTask)
+        printf("[%s] FRAG_OMP_NO_FMAXMAP is set: no Fmax bitmap, Fmax tested cell by cell\n",
+               fdate());
+    }
+    else
+    {
+      tmp = MPI_Wtime();
+      if (fmaxmap_build())
+        return 1;
+      tmp = MPI_Wtime() - tmp;
+      if (!ThisTask)
+        printf("[%s] Fmax bitmap built, cputime = %14.6f\n", fdate(), tmp);
+    }
+  }
 #endif
 
   /* In the updated code, fragmentation is performed twice;
@@ -1286,17 +1446,24 @@ int fragment()
            fdate(), BestPredPeakFactor, params.PredPeakFactor);
   }
 
+#ifndef CLASSIC_FRAGMENTATION
+  fmaxmap_free();
+#endif
+
   return 0;
 }
 
 void sort_and_organize(void)
 {
-  double tmp;
+  double tmp = 0.0;
   int i;
 
-  tmp = MPI_Wtime();
-  if (!ThisTask)
-    printf("[%s] Starting sorting\n", fdate());
+  if (!frag_sort_quiet)
+  {
+    tmp = MPI_Wtime();
+    if (!ThisTask)
+      printf("[%s] Starting sorting\n", fdate());
+  }
 
   /* Two-pass stable radix sort: exactly equivalent to qsort(index_compare_F).
      Pass 1: sort by frag_pos ascending.
@@ -1359,10 +1526,13 @@ void sort_and_organize(void)
     pos_index[sorted_pos[i]] = i;
   }
 
-  tmp = MPI_Wtime() - tmp;
-  cputime.sort += tmp;
-  if (!ThisTask)
-    printf("[%s] Sorting done, total cputime = %14.6f\n", fdate(), tmp);
+  if (!frag_sort_quiet)
+  {
+    tmp = MPI_Wtime() - tmp;
+    cputime.sort += tmp;
+    if (!ThisTask)
+      printf("[%s] Sorting done, total cputime = %14.6f\n", fdate(), tmp);
+  }
 }
 
 /* reorders frag_pos and frag after they have been index-sorted */

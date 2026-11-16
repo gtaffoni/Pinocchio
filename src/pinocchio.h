@@ -1210,6 +1210,14 @@ int distribute_remote(dist_carry *);
 int distribute_back(void);
 int my_distribute_back(void);
 int distribute_back_alltoall(void);
+#ifndef CLASSIC_FRAGMENTATION
+/* The Fmax bitmap of the local FFT slab, built once per run of fragment()
+   and read-only afterwards: it replaces the per-cell test
+   products[i].Fmax >= outputs.Flast inside update_distmap(), which was
+   reading a 64-byte cache line to use 4 bytes of it.  See distribute.c. */
+int fmaxmap_build(void);
+void fmaxmap_free(void);
+#endif
 
 /* prototypes for functions defined in fragment.c */
 int fragment_driver(void);

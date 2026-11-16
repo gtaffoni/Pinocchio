@@ -443,6 +443,31 @@ GSL_LIBR    = -L/data/NVC_LIB/gsl-2.8/local/lib -lgsl -lgslcblas
 GSL_INCL    = -I/data/NVC_LIB/gsl-2.8/local/include
 endif
 
+###################### gen10 (gen10-NN, INAF Trieste) ######################
+# Blocco fornito da Morgan (gtaffoni), 12 novembre 2026.  Fino a questa
+# versione NON era nei pacchetti e andava aggiunto a mano a ogni tornata.
+# FFTW_LIB/FFTW_INC/GSL_LIB/GSL_INC arrivano dall'ambiente (module load).
+ifeq ($(SYSTYPE),gen10)
+CC          =  mpicc
+CDEBUG      = -ggdb3 -Wall $(OMP_FLAG)
+COPTIMIZED  = -O3 -Wno-unused-result $(OMP_FLAG)
+FFTW_LIBR   = -L$(FFTW_LIB) -lfftw3_mpi -lfftw3 $(OMP_FFTW)
+FFTW_INCL   = -I$(FFTW_INC)/include
+PFFT_HOME   = /opt/cluster/spack/opt/spack/linux-centos7-skylake_avx512/gcc-11.2.0/pfft-1.0.8-alpha-xnirtbgqtjcppjftn2ba5hbvjr6p2cbz/
+PFFT_LIBR   = -L$(PFFT_HOME)/lib -lpfft
+PFFT_INCL   = -I$(PFFT_HOME)/include
+# heFFTe e' richiesto senza condizioni: non esiste nessuna variabile
+# USE_HEFFTE nel Makefile, e passarla sulla riga di make non ha effetto.
+HEFFTE_DIR  = /beegfs/gtaffoni/SW
+HEFF_LIBR   = -L$(HEFFTE_DIR)/lib -lheffte
+HEFF_INCL   = -I$(HEFFTE_DIR)/include
+#
+MPI_LIBR    =
+MPI_INCL    =
+GSL_LIBR    = -L$(GSL_LIB) -lgsl -lgslcblas -lm
+GSL_INCL    = -I$(GSL_INC)/
+endif
+
 ########## System-specific Configuration end ##########
 
 # Include paths for libraries #

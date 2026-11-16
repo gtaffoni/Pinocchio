@@ -119,7 +119,16 @@ static void radix_sort_core(
   int nthreads;
 
 #ifdef _OPENMP
-  nthreads = omp_get_max_threads();
+  /* One thread when this sort is itself inside a parallel region: since the
+     sorts of the T sub-boxes now run one per thread (fragment.c), the three
+     phases below would be a NESTED region.  With the default
+     max-active-levels that collapses to a team of one anyway, but asking for
+     T threads inside each of T threads is an invitation to oversubscribe the
+     day someone sets OMP_NESTED, and the result does not depend on nthreads:
+     the prefix sum runs bucket-major over the threads in order, and
+     schedule(static) hands out increasing contiguous chunks, so the output is
+     the stable sequential order for any team size. */
+  nthreads = (omp_in_parallel() ? 1 : omp_get_max_threads());
   if (nthreads > MAX_SORT_THREADS)
     nthreads = MAX_SORT_THREADS;
 #else
@@ -278,7 +287,7 @@ void parallel_radix_sort_by_fmax_desc(
 
   /* Extract keys and initialize index array */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel())
 #endif
   for (i = 0; i < N; i++)
     {
@@ -293,7 +302,7 @@ void parallel_radix_sort_by_fmax_desc(
   /* Copy sorted indices to the output array.
      key_arr aliases indices, so we must copy from buf_idx. */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel())
 #endif
   for (i = 0; i < N; i++)
     indices[i] = buf_idx[i];
@@ -386,7 +395,7 @@ void parallel_radix_sort_fmax_desc_stable_by_pos(
      Initialize buf_idx to the pass-1 permutation so the stable sort
      preserves position order for tied Fmax values. */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel())
 #endif
   for (i = 0; i < N; i++)
     {
@@ -403,7 +412,7 @@ void parallel_radix_sort_fmax_desc_stable_by_pos(
 
   /* Copy sorted permutation to indices (output). */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel())
 #endif
   for (i = 0; i < N; i++)
     indices[i] = buf_idx[i];
@@ -443,7 +452,7 @@ void parallel_radix_sort_by_position_asc(
 
   /* Extract keys and initialize index array */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel())
 #endif
   for (i = 0; i < N; i++)
     {
@@ -456,7 +465,7 @@ void parallel_radix_sort_by_position_asc(
 
   /* Copy sorted indices to output */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel())
 #endif
   for (i = 0; i < N; i++)
     indices[i] = buf_idx[i];

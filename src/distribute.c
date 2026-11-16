@@ -634,9 +634,25 @@ int distribute_remote(dist_carry *c)
       unsigned int mapl = distmap_length(size);
 
       update_distmap(bm_ptr, b);
-      for (unsigned int i = 0; i < size; i++)
-        if (get_distmap_bit(bm_ptr, i))
-          count++;
+
+      /* One popcount per word instead of 32 bit extractions.  The bits beyond
+         `size` in the last word MUST be masked off: update_distmap() leaves
+         them as they were, and what they were is whatever the sender's
+         allocation happened to contain. */
+      for (unsigned int w = 0; w < mapl; w++)
+      {
+        unsigned int base = w * UINTLEN;
+        unsigned int nbit = (base + UINTLEN <= size ? UINTLEN : size - base);
+        unsigned int mask = (nbit == UINTLEN ? ~0u : ((1u << nbit) - 1u));
+#if defined(__GNUC__) || defined(__clang__)
+        count += __builtin_popcount(bm_ptr[w] & mask);
+#else
+        {
+          unsigned int v = bm_ptr[w] & mask;
+          while (v) { count += (int)(v & 1u); v >>= 1; }
+        }
+#endif
+      }
       bm_ptr += mapl;
     }
 
@@ -1444,6 +1460,25 @@ unsigned int fft_space_index(unsigned int pos, int *box)
                         MyGrids[0].GSlocal);
 }
 
+/* The same index, with the sub-box geometry passed IN instead of read from
+   the global `subbox`.  It exists because `subbox` is threadprivate
+   (pinocchio.h:579): inside the omp region of build_distmap() a worker thread
+   does not have the bound sub-box, so stabl[] and Lgwbl[] must be read before
+   the region and handed over.  One formula, two entry points, so the two can
+   never drift apart. */
+static unsigned int subbox_space_index_at(unsigned int pos, const int *box,
+                                          const int *stabl, const int *Lgwbl)
+{
+  unsigned int ip, jp, kp;
+
+  INDEX_TO_COORD(pos, ip, jp, kp, (box + 3)); /* coords within the intersection */
+
+  return COORD_TO_INDEX(((ip + box[_x_]) % MyGrids[0].GSglobal[_x_] - stabl[_x_] + MyGrids[0].GSglobal[_x_]) % MyGrids[0].GSglobal[_x_],
+                        ((jp + box[_y_]) % MyGrids[0].GSglobal[_y_] - stabl[_y_] + MyGrids[0].GSglobal[_y_]) % MyGrids[0].GSglobal[_y_],
+                        ((kp + box[_z_]) % MyGrids[0].GSglobal[_z_] - stabl[_z_] + MyGrids[0].GSglobal[_z_]) % MyGrids[0].GSglobal[_z_],
+                        Lgwbl);
+}
+
 unsigned int subbox_space_index(unsigned int pos, int *box)
 {
   /* here we go
@@ -1452,14 +1487,7 @@ unsigned int subbox_space_index(unsigned int pos, int *box)
      (3) then we compute the position in the local subbox, imposing PBCs again,
      (4) and finally the index */
 
-  unsigned int ip, jp, kp;
-
-  INDEX_TO_COORD(pos, ip, jp, kp, (box + 3)); /* coords within the intersection */
-
-  return COORD_TO_INDEX(((ip + box[_x_]) % MyGrids[0].GSglobal[_x_] - subbox.stabl[_x_] + MyGrids[0].GSglobal[_x_]) % MyGrids[0].GSglobal[_x_],
-                        ((jp + box[_y_]) % MyGrids[0].GSglobal[_y_] - subbox.stabl[_y_] + MyGrids[0].GSglobal[_y_]) % MyGrids[0].GSglobal[_y_],
-                        ((kp + box[_z_]) % MyGrids[0].GSglobal[_z_] - subbox.stabl[_z_] + MyGrids[0].GSglobal[_z_]) % MyGrids[0].GSglobal[_z_],
-                        subbox.Lgwbl);
+  return subbox_space_index_at(pos, box, subbox.stabl, subbox.Lgwbl);
 }
 
 #ifndef CLASSIC_FRAGMENTATION
@@ -1488,28 +1516,190 @@ void set_distmap_bit(unsigned int *map, unsigned int pos, int value)
 
 void build_distmap(unsigned int *map, int *box)
 {
-  /* the receiver builds the map used for distribution */
-  unsigned int size = box[3] * box[4] * box[5];
+  /* the receiver builds the map used for distribution.
 
-  if (map_to_be_used)
-    for (unsigned int i = 0; i < size; i++)
-      set_distmap_bit(map, i, get_map_bit(subbox_space_index(i, box)));
-  else
-    for (unsigned int i = 0; i < size; i++)
-      set_distmap_bit(map, i, get_mapup_bit(subbox_space_index(i, box)));
+     ONE WORD per iteration, not one cell.  set_distmap_bit() is a
+     read-modify-write of a 32-bit word, so two threads touching two cells of
+     the same word would lose one of the two updates; a thread that owns the
+     whole word cannot.  Every bit is then computed by the same expression as
+     before and written at the same position, and the bits beyond `size` in
+     the last word are preserved rather than zeroed, so the map is identical
+     bit by bit to the cell-by-cell loop -- whatever the number of threads.
+
+     Three things are read BEFORE the region on purpose, and all three are
+     threadprivate (pinocchio.h:734-746), i.e. a worker thread does NOT
+     inherit the value the encountering thread has:
+       map_to_be_used  -> use_map
+       frag_map / frag_map_update -> src   (what get_map_bit/get_mapup_bit read)
+       subbox.stabl, subbox.Lgwbl -> passed to subbox_space_index_at()
+
+     The two clauses on the pragma are not decoration either.
+     num_threads(NFragThreads): the number of threads a rank has is the T of
+     the parameter file, one per sub-box, not whatever OMP_NUM_THREADS says --
+     the same rule the causal walk and the local half already follow, and the
+     reason the acceptance test exercises the parallel path while pinning
+     OMP_NUM_THREADS=1.  It also means the FRAG_OMP=NO build, where
+     NFragThreads stays 1 (variables.c:41), opens no region at all.
+     !omp_in_parallel(): update_distmap() -- same pattern -- is called from
+     keep_data(), which already runs one thread per sub-box; with the default
+     max-active-levels a nested region collapses to one thread anyway, but a
+     routine whose result must be reproducible cannot depend on a default that
+     OMP_NESTED can flip. */
+  unsigned int size = box[3] * box[4] * box[5];
+  size_t nwords = (size_t)distmap_length(size);
+  const int use_map = map_to_be_used;
+  const unsigned int *src = (use_map ? frag_map : frag_map_update);
+  const int stabl[3] = {subbox.stabl[_x_], subbox.stabl[_y_], subbox.stabl[_z_]};
+  const int Lgwbl[3] = {subbox.Lgwbl[_x_], subbox.Lgwbl[_y_], subbox.Lgwbl[_z_]};
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) num_threads(NFragThreads) \
+    if (NFragThreads > 1 && !omp_in_parallel())
+#endif
+  for (size_t w = 0; w < nwords; w++)
+  {
+    unsigned int base = (unsigned int)(w * UINTLEN);
+    unsigned int last = (base + UINTLEN < size ? base + UINTLEN : size);
+    unsigned int nbit = last - base;
+    unsigned int mask = (nbit == UINTLEN ? ~0u : ((1u << nbit) - 1u));
+    unsigned int acc = 0;
+
+    for (unsigned int i = base; i < last; i++)
+    {
+      unsigned int q = subbox_space_index_at(i, box, stabl, Lgwbl);
+      if ((src[q / UINTLEN] >> (q % UINTLEN)) & 1u)
+        acc |= (1u << (i - base));
+    }
+
+    map[w] = (map[w] & ~mask) | acc;
+  }
+}
+
+/* ---- The precomputed Fmax bitmap --------------------------------------
+   update_distmap() used to test products[i].Fmax >= outputs.Flast cell by
+   cell.  Fmax is 4 bytes inside a product_data that measures 112 with the
+   default options -- TWO_LPT + THREE_LPT + SNAPSHOT (which adds zacc and
+   group_ID) + RECOMPUTE_DISPLACEMENTS -- so every test dragged a
+   64-byte cache line in to use 4 of its bytes -- and the test runs on EVERY
+   cell of every intersection, on all the passes of the segment loop, while
+   only a minority of those cells is ever copied.  At 320^3 on 4 ranks that
+   was ~1.2 GB read per pass per rank to consult 75 MB of Fmax.
+
+   The predicate is constant for the whole of fragment():
+     - products[].Fmax is written only by compute_collapse_times(), which is
+       called only from the smoothing loop of fmax.c;
+     - outputs.Flast = outputs.F[outputs.n-1] is assigned once, in
+       initialization.c;
+   so it can be evaluated once into one bit per cell of the local FFT slab.
+   That is total_local_size/8 bytes -- 0.98 MB per rank at 320^3 on 4 ranks,
+   an eighth of a byte per particle against a budget of 650 -- and it is
+   read-only for the rest of fragmentation, so the threads share it exactly
+   as they share products[].
+
+   The result is identical by construction: same predicate, same order, only
+   evaluated earlier.  If the bitmap is not there, update_distmap() takes the
+   old path, so the two can be compared. */
+
+static unsigned int *fmaxmap = NULL;
+
+int fmaxmap_build(void)
+{
+  unsigned int size = MyGrids[0].total_local_size;
+  size_t nwords = (size_t)distmap_length(size);
+
+  /* Rebuild unconditionally.  Keeping a bitmap found in place would be a
+     trap the day fragment() is called twice: every error path of fragment()
+     returns without calling fmaxmap_free(), so a failed first call would
+     leave a bitmap behind and the second would silently reuse it. */
+  fmaxmap_free();
+
+  /* malloc(0) may return NULL on a conforming implementation, which would
+     turn an empty slab into a spurious allocation failure. */
+  fmaxmap = (unsigned int *)malloc((nwords ? nwords : 1) * sizeof(unsigned int));
+  if (fmaxmap == NULL)
+  {
+    printf("ERROR on task %d: cannot allocate the Fmax bitmap, %zu bytes\n",
+           ThisTask, nwords * sizeof(unsigned int));
+    fflush(stdout);
+    return 1;
+  }
+
+  /* One WORD per iteration, not one cell: set_distmap_bit() is a
+     read-modify-write of a word, so splitting the cells among threads would
+     have two of them writing the same word.  A word depends only on
+     products[], so the bitmap does not depend on the number of threads. */
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+  for (size_t w = 0; w < nwords; w++)
+  {
+    unsigned int acc = 0;
+    unsigned int base = (unsigned int)(w * UINTLEN);
+    unsigned int last = (base + UINTLEN < size ? base + UINTLEN : size);
+    for (unsigned int i = base; i < last; i++)
+      if (products[i].Fmax >= outputs.Flast)
+        acc |= (1u << (i - base));
+    fmaxmap[w] = acc;
+  }
+
+  return 0;
+}
+
+void fmaxmap_free(void)
+{
+  if (fmaxmap != NULL)
+  {
+    free(fmaxmap);
+    fmaxmap = NULL;
+  }
 }
 
 void update_distmap(unsigned int *map, int *box)
 {
+  /* ONE WORD per iteration, for the reason given at build_distmap().  Here it
+     is even simpler to see that nothing changes: the new value of bit i
+     depends only on the OLD value of bit i and on read-only state, so
+     computing a whole word before storing it gives the same word the
+     cell-by-cell read-modify-write gave.  Bits beyond `size` in the last word
+     are left exactly as they were, as the old loop left them.
 
+     Everything this loop reads besides `map` is shared, not threadprivate:
+     products[], outputs.Flast, MyGrids[0] (inside fft_space_index) and the
+     Fmax bitmap.  So, unlike build_distmap(), there is nothing to hoist.
+     The two clauses on the pragma mean what they mean there. */
   unsigned int size = box[3] * box[4] * box[5];
-  unsigned int bit, i;
+  size_t nwords = (size_t)distmap_length(size);
+  unsigned int *fm = fmaxmap; /* hoisted out of the loop on purpose */
 
-  for (i = 0; i < size; i++)
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) num_threads(NFragThreads) \
+    if (NFragThreads > 1 && !omp_in_parallel())
+#endif
+  for (size_t w = 0; w < nwords; w++)
   {
+    unsigned int base = (unsigned int)(w * UINTLEN);
+    unsigned int last = (base + UINTLEN < size ? base + UINTLEN : size);
+    unsigned int nbit = last - base;
+    unsigned int mask = (nbit == UINTLEN ? ~0u : ((1u << nbit) - 1u));
+    unsigned int word = map[w];
+    unsigned int keep = 0;
 
-    bit = get_distmap_bit(map, i);
-    set_distmap_bit(map, i, (bit & (products[fft_space_index(i, box)].Fmax >= outputs.Flast)));
+    if (fm != NULL)
+    {
+      for (unsigned int i = base; i < last; i++)
+        if (((word >> (i - base)) & 1u) &&
+            get_distmap_bit(fm, fft_space_index(i, box)))
+          keep |= (1u << (i - base));
+    }
+    else
+    {
+      for (unsigned int i = base; i < last; i++)
+        if (((word >> (i - base)) & 1u) &&
+            products[fft_space_index(i, box)].Fmax >= outputs.Flast)
+          keep |= (1u << (i - base));
+    }
+
+    map[w] = (word & ~mask) | keep;
   }
 }
 
