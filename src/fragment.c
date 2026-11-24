@@ -680,8 +680,8 @@ int fragment()
     if (!ThisTask && !said_code)
     {
       said_code = 1;
-      printf("[%s] [FRAG_OMP] code: 20261117 division-free index arithmetic,"
-             " parallel shift and group velocities\n",
+      printf("[%s] [FRAG_OMP] code: 20261124 parallel catalog composition,"
+             " division-free index arithmetic, parallel shift and group velocities\n",
              fdate());
       fflush(stdout);
     }

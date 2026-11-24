@@ -58,7 +58,18 @@ int compute_mf(int iout)
 	   arenas here and then reducing over R ranks associates the additions
 	   differently from a reduction over R*T ranks.  That is M2 in the audit:
 	   it moves only the three columns of mf.out that pass through
-	   massinbin[], and leaves the halo counts exact. */
+	   massinbin[], and leaves the halo counts exact.
+
+	   NOT parallel over the sub-boxes, although the loop has exactly the
+	   shape of the one write_catalog() now threads.  Two reasons, and the
+	   first is enough: massinbin_local is a double accumulation, and an
+	   OpenMP reduction adds the partials in an unspecified order, so the same
+	   binary on the same input could print different last bits from one run
+	   to the next -- a worse property than the deterministic decomposition
+	   dependence that M2 documents.  The second is that it would buy little:
+	   this pass is a histogram with no cosmology in it, while fill_mycat()
+	   reaches GrowingMode(), q2x() and vel() for every halo, and the
+	   measurement says the T-proportional cost of the window is there. */
 	for (int isub = 0; isub < FRAG_NSUB; isub++)
 	{
 		FRAG_BIND(isub);
@@ -412,20 +423,117 @@ int write_catalog(int iout)
 	else
 		hfactor = 1.0;
 
-	/* Every sub-box checks that its block fits in its own buffer BEFORE any
-	   message is sent.  Checking here rather than next to the fill is what
-	   preserves the original property that no rank can bail out while the
-	   collector is already waiting in MPI_Recv. */
+	/* ------------------------------------------------------------------
+	   THE TWO PASSES OVER THE GROUPS, ONE THREAD PER SUB-BOX.
+
+	   Composing a block is the expensive half of writing a catalog, and it
+	   was serial over the sub-boxes: with R*T fixed, a rank owning T
+	   sub-boxes walked its groups T times in a row, while the bytes written,
+	   the writer and the number of blocks stayed the same in every
+	   configuration (with NumFiles=1 the writer is task 0 alone, and every
+	   log says so, twenty times, at (32,1) as at (4,8)).
+
+	   The evidence, and its limit.  cputime.io is task 0's own clock over a
+	   window holding three serial loops over the sub-boxes -- count_mycat()
+	   here, fill_mycat() here, and the histogram in compute_mf() -- plus a
+	   barrier and the writes.  On gen10 at 320^3, 20 outputs, it costs 37.6
+	   / 62.2 / 103.6 / 170.9 ms per output at T = 1 / 2 / 4 / 8, which a
+	   least-squares a + b*T fits with a = 23 ms and b = 19 ms, residuals
+	   under 5 ms.  Linear in T is what three serial per-sub-box passes
+	   predict, and the bytes rule the disc out; but b is the three passes
+	   TOGETHER, and nobody has timed them apart.  This patch threads the
+	   first two and leaves compute_mf() serial on purpose (see the note
+	   there), so the next round's number is the split.  The baseline moves
+	   too: (32,1) measured 0.65, 0.75 and 0.89 s over three rounds.
+
+	   In pure MPI all of this is parallel for free, because a sub-box IS a
+	   process; here it has to be said.
+
+	   What is parallel is only the composition, which touches nothing but
+	   the bound arena (groups, ngroups, subbox, and the arena's own
+	   wheretoplace_mycat buffer) plus read-only globals.  Everything that
+	   follows -- the writes on the collector, the MPI_Send on the others --
+	   stays serial and in sub-box order, because the file must remain a
+	   sequence of blocks in global sub-box order (contract M1) and because
+	   MPI_THREAD_FUNNELED does not let a worker thread call MPI at all.
+
+	   Each thread takes its own set of GSL interpolation accelerators:
+	   fill_mycat() reaches GrowingMode() through set_obj()/set_weight(), and
+	   those accelerators are a mutable cache (cosmo.c, step 6b).  That is the
+	   only shared mutable state on this path: set_obj() is already called
+	   from the threaded walk (build_groups.c:1966 and :2052, inside the
+	   parallel region of fragment.c), and q2x(), vel() and set_obj_vel()
+	   hold no statics -- they read their argument, subbox and params.
+	   ------------------------------------------------------------------ */
+
+	/* Pass one: every sub-box checks that its block fits in its own buffer
+	   BEFORE any message is sent.  Checking here rather than next to the fill
+	   is what preserves the original property that no rank can bail out while
+	   the collector is already waiting in MPI_Recv.  count_mycat() calls no
+	   cosmology, so this pass needs no accelerators.  A return out of a
+	   parallel region is illegal, hence the counter. */
+	double t_comp = MPI_Wtime();
+	int cerr = 0;
+#pragma omp parallel for num_threads(NFragThreads) schedule(static, 1) \
+    reduction(+ : cerr) if (FRAG_WALK_PARALLEL)
 	for (int isub = 0; isub < FRAG_NSUB; isub++)
 	{
 		FRAG_BIND(isub);
 		if (count_mycat() * sizeof(catalog_data) > subbox.PredNpeaks * sizeof(histories_data))
-		{
-			printf("ERROR on task %d: surprisingly, memory reserved to mycat is insufficient in write_catalog\n", ThisTask);
-			fflush(stdout);
-			return 1;
-		}
+			cerr++;
+		FRAG_SAVE(isub);
 	}
+	FRAG_BIND(0);
+
+	if (cerr)
+	{
+		printf("ERROR on task %d: surprisingly, memory reserved to mycat is insufficient in write_catalog (%d sub-box%s)\n",
+			   ThisTask, cerr, (cerr == 1 ? "" : "es"));
+		fflush(stdout);
+		return 1;
+	}
+
+	/* Pass two: compose the blocks.  Done here, before the collector/sender
+	   split, because both sides need them: the collector writes its own and
+	   the others send theirs, and in either case the block of sub-box t lives
+	   in arena t's buffer, exactly as it did when the fill was inline. */
+	int ngood_sub[FRAG_NSUB];
+	int ferr = 0;
+#pragma omp parallel num_threads(NFragThreads) reduction(+ : ferr) \
+    if (FRAG_WALK_PARALLEL)
+	{
+		ferr += cosmo_accel_thread_begin();
+
+#pragma omp for schedule(static, 1)
+		for (int isub = 0; isub < FRAG_NSUB; isub++)
+		{
+			FRAG_BIND(isub);
+			ngood_sub[isub] = fill_mycat(iout, hfactor, GGrid,
+										 (catalog_data *)wheretoplace_mycat);
+			FRAG_SAVE(isub);
+		}
+
+		cosmo_accel_thread_end();
+	} /* omp parallel */
+	FRAG_BIND(0);
+
+	if (ferr)
+	{
+		printf("ERROR on task %d: could not give every thread its own GSL accelerators in write_catalog\n", ThisTask);
+		fflush(stdout);
+		return 1;
+	}
+
+	/* The two passes, timed.  Without this line their cost can only be
+	   inferred from the slope of cputime.io against T, which is three serial
+	   loops lumped together; with it, the next run says what the composition
+	   costs and what is left is the barrier, the writes and compute_mf().
+	   No timestamp and the value in the third field, like the other
+	   [FRAG_OMP] lines, so the same awk sums them. */
+	t_comp = MPI_Wtime() - t_comp;
+	if (!ThisTask)
+		printf("[FRAG_OMP] catalog: %10.3f s wall-clock over the %d sub-box(es)\n",
+			   t_comp, FRAG_NSUB);
 
 	nhalos = 0;
 
@@ -480,7 +588,7 @@ int write_catalog(int iout)
 		{
 			FRAG_BIND(isub);
 			mycat = (catalog_data *)wheretoplace_mycat;
-			ngood = fill_mycat(iout, hfactor, GGrid, mycat);
+			ngood = ngood_sub[isub];
 			write_catalog_block(file, mycat, ngood);
 			nhalos += ngood;
 		}
@@ -528,7 +636,7 @@ int write_catalog(int iout)
 			{
 				FRAG_BIND(isub);
 				mycat = (catalog_data *)wheretoplace_mycat;
-				ngood = fill_mycat(iout, hfactor, GGrid, mycat);
+				ngood = ngood_sub[isub];
 
 				MPI_Send(&ngood, 1, MPI_INT, collector, 0, MPI_COMM_WORLD);
 				if (ngood)
