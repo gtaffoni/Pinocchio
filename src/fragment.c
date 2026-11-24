@@ -41,7 +41,7 @@ void reorder_nofrag(int *, int);
 void sort_and_organize(void);
 #ifdef RECOMPUTE_DISPLACEMENTS
 int shift_all_displacements(void);
-int recompute_group_velocities(void);
+int recompute_group_velocities(int *);
 #endif
 
 /* The FRAG_NSUB / FRAG_ISUB / FRAG_BIND / FRAG_SAVE macros moved to
@@ -680,9 +680,8 @@ int fragment()
     if (!ThisTask && !said_code)
     {
       said_code = 1;
-      printf("[%s] [FRAG_OMP] code: 20261116b word-wise distmap loops,"
-             " parallel sub-box sorts, parallel peaks loop,"
-             " division-free index arithmetic\n",
+      printf("[%s] [FRAG_OMP] code: 20261117 division-free index arithmetic,"
+             " parallel shift and group velocities\n",
              fdate());
       fflush(stdout);
     }
@@ -1220,8 +1219,14 @@ int fragment()
           /* computation of displacements for the next redshift */
           if (!ThisTask)
             printf("\n[%s] Computing displacements for redshift %f\n", fdate(), ScaleDep.z[mysegment]);
+          tmp = MPI_Wtime();
           if (shift_all_displacements())
             return 1;
+          tmp = MPI_Wtime() - tmp;
+          /* No timestamp and the value as the third field, like the other
+             [FRAG_OMP] lines: it makes them all summable with the same awk. */
+          if (!ThisTask)
+            printf("[FRAG_OMP] shift: %10.3f s wall-clock\n", tmp);
 
 #if defined(SCALE_DEPENDENT) || defined(READ_PK_TABLE) || defined(MOD_GRAV_FR)
           /* Scale-dependent growth: must recompute derivatives via FFTs */
@@ -1257,12 +1262,57 @@ int fragment()
              them, so a DONE sub-box whose velocities were not refreshed would
              have its final halos placed with the previous segment's
              velocities in all the outputs still to come. */
-          for (int isub = 0; isub < FRAG_NSUB; isub++)
+          /* One thread per sub-box, like every other loop over the
+             sub-boxes.  What used to prevent it was not the arithmetic --
+             each sub-box averages its own groups over its own linking_list,
+             all arena-local -- but a collective: recompute_group_velocities()
+             ended with an MPI_Reduce of a diagnostic counter, and T threads
+             entering MPI_Reduce together is forbidden under
+             MPI_THREAD_FUNNELED and a deadlock waiting to happen.  The
+             collective now lives here, after the join, once per segment
+             instead of T times. */
           {
-            FRAG_BIND(isub);
-            if (recompute_group_velocities())
+            double t_rgv = MPI_Wtime();
+            int rerr = 0;
+            int bad[FRAG_NSUB];
+
+#ifdef FRAG_OMP
+#pragma omp parallel for num_threads(NFragThreads) schedule(static, 1) \
+    reduction(+ : rerr) if (NFragThreads > 1)
+#endif
+            for (int isub = 0; isub < FRAG_NSUB; isub++)
+            {
+              FRAG_BIND(isub);
+              bad[isub] = 0;
+              rerr += (recompute_group_velocities(&bad[isub]) != 0);
+              FRAG_SAVE(isub);
+            }
+
+            /* the loop used to return with the LAST sub-box bound, and the
+               dprintf below still reads subbox.Nstored */
+            FRAG_BIND(FRAG_NSUB - 1);
+
+            {
+              int bad_rank = 0, bad_total = 0;
+              for (int isub = 0; isub < FRAG_NSUB; isub++)
+                bad_rank += bad[isub];
+              if (bad_rank)
+                printf("ERROR on Task %d: %d groups had linking_list walk issues\n",
+                       ThisTask, bad_rank);
+              /* every rank reaches this, error or not: leaving a rank out of
+                 a collective hangs the others */
+              MPI_Reduce(&bad_rank, &bad_total, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+              dprintf(VDIAG, 0, "[%s] DIAG recompute_group_velocities: %d bad walks in all\n",
+                      fdate(), bad_total);
+            }
+
+            if (rerr)
               return 1;
-            FRAG_SAVE(isub);
+
+            t_rgv = MPI_Wtime() - t_rgv;
+            if (!ThisTask)
+              printf("[FRAG_OMP] group-vel: %10.3f s wall-clock over the %d sub-box(es)\n",
+                     t_rgv, FRAG_NSUB);
           }
 
           dprintf(VDIAG, 0, "[%s] DIAG segment %d: Nstored=%u after redistribute\n",
@@ -1935,8 +1985,35 @@ int shift_all_displacements()
 {
   /* Shifts all Vel to Vel_prev, at all orders */
 
-  /* This shifts Vel_prev to Vel in the fft space */
-  for (int i = 0; i < MyGrids[0].total_local_size; i++)
+  /* This shifts Vel_prev to Vel in the fft space.
+
+     ONE PRAGMA, and it was the largest single serial item left in
+     fragment().  The loop is a pure copy -- 12 floats per cell, no arithmetic
+     at all -- over the whole FFT slab of the rank, once per segment, 19 times
+     per run at 320^3.  It is bit-exact by construction: there is nothing to
+     reassociate.
+
+     The sibling of this function, scale_products_displacements() (fmax.c),
+     sweeps the same array with exactly this pragma and has done for a long
+     time; this one simply never got it.  On 8 threads that one moves ~56 GB/s
+     against ~7.2 GB/s on one, which is the calibration for what to expect
+     here.
+
+     num_threads(NFragThreads) rather than the ambient count, for the reason
+     that holds everywhere else in FRAG_OMP: the threads of a rank are the T
+     of the parameter file, one per sub-box, all on one socket.  It also
+     means the FRAG_OMP=NO build, where NFragThreads is 1, opens no region.
+
+     The index is a ptrdiff_t, not an int: total_local_size is a ptrdiff_t and
+     at 2160^3 on few ranks the product exceeds 2^31.  No behaviour changes
+     at the sizes run so far -- 8.2 M cells per rank at 320^3 on 4 -- but an
+     int loop over a ptrdiff_t bound is a trap waiting for the production
+     run. */
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) num_threads(NFragThreads) \
+    if (NFragThreads > 1)
+#endif
+  for (ptrdiff_t i = 0; i < MyGrids[0].total_local_size; i++)
     for (int ia = 0; ia < 3; ia++)
     {
       products[i].Vel_prev[ia] = products[i].Vel[ia];
@@ -1951,8 +2028,16 @@ int shift_all_displacements()
   return 0;
 }
 
-int recompute_group_velocities()
+int recompute_group_velocities(int *bad_walks)
 {
+  /* The MPI_Reduce and the diagnostic print that used to sit at the end of
+     this function are now the CALLER's business, for two reasons.  The
+     mechanical one: this function is called once per sub-box, so the loop
+     around it could not be parallelised while a collective lived inside it --
+     T threads entering MPI_Reduce together is both forbidden under
+     MPI_THREAD_FUNNELED and a recipe for a deadlock.  The frugal one: the
+     reduction ran T times per segment, 152 times per run at (R=4,T=8), to
+     compute a number that is printed only at verbose level 2 or above. */
   /* Recompute average displacements of group velocities */
   int next, npart, i, ia;
   int diag_ngroups = 0, diag_bad_walks = 0;
@@ -2018,14 +2103,11 @@ int recompute_group_velocities()
       }
     }
 
-  if (diag_bad_walks)
-    printf("ERROR on Task %d: %d groups had linking_list walk issues\n",
-           ThisTask, diag_bad_walks);
-
-  int diag_bad_total = 0;
-  MPI_Reduce(&diag_bad_walks, &diag_bad_total, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
-  dprintf(VDIAG, 0, "[%s] DIAG recompute_group_velocities: %d groups processed, %d bad walks\n",
-          fdate(), diag_ngroups, diag_bad_total);
+  /* no printf, no collective, no fdate() in here: see the note at the top of
+     the function.  The caller sums these over the sub-boxes and reports once. */
+  if (bad_walks != NULL)
+    *bad_walks = diag_bad_walks;
+  (void)diag_ngroups;
 
   return 0;
 }
