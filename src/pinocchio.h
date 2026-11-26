@@ -1204,6 +1204,7 @@ typedef struct
   unsigned long long offset; /* frag_offset as the local half left it      */
   int my_subbox[6];          /* normalised by intersection(): see above    */
   double t_keep;             /* its own time, for the phase report         */
+  double t_keep3[3];         /* the three passes: build, filter, copy      */
 } dist_carry;
 int distribute_local(dist_carry *);
 int distribute_remote(dist_carry *);

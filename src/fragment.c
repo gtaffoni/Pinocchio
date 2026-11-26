@@ -169,11 +169,22 @@ static int frag_distribute_subboxes(int map_flag, int reset_nneeded, int do_sort
   t_local = MPI_Wtime() - t_local;
   if (!ThisTask)
   {
-    double t_keep_sum = 0.0;
+    double t_keep_sum = 0.0, t3[3] = {0.0, 0.0, 0.0};
     for (int isub = 0; isub < FRAG_NSUB; isub++)
+    {
       t_keep_sum += carry[isub].t_keep;
+      for (int k = 0; k < 3; k++)
+        t3[k] += carry[isub].t_keep3[k];
+    }
     printf("[FRAG_OMP] local half: %10.3f s wall-clock, %10.3f s summed over the %d sub-box(es)\n",
            t_local, t_keep_sum, FRAG_NSUB);
+    /* The three passes keep_data() makes over the same cells, summed over the
+       sub-boxes like the line above.  Until now their split could only be
+       deduced from the remote half's timers; this measures it.  Value in the
+       third field, like the other [FRAG_OMP] lines, so the same awk sums it;
+       the other two are in the sixth and ninth. */
+    printf("[FRAG_OMP] keep_data: %10.3f s build, %10.3f s filter, %10.3f s copy, summed over the %d sub-box(es)\n",
+           t3[0], t3[1], t3[2], FRAG_NSUB);
     fflush(stdout);
   }
 
@@ -680,8 +691,9 @@ int fragment()
     if (!ThisTask && !said_code)
     {
       said_code = 1;
-      printf("[%s] [FRAG_OMP] code: 20261124 parallel catalog composition,"
-             " division-free index arithmetic, parallel shift and group velocities\n",
+      printf("[%s] [FRAG_OMP] code: 20261125c hypercube split three ways"
+             " (same-sock/cross-sock/off-node) by machine and NUMA node,"
+             " exact against pack+send+recv+unpack; chunk size reported\n",
              fdate());
       fflush(stdout);
     }

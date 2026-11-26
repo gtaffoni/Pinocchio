@@ -569,8 +569,22 @@ int scale_products_displacements(double z_prev, double z_curr)
 
   double timetmp = MPI_Wtime();
   /* Scale current displacements in place; previous displacements are left
-     as-is (already containing the z_prev values after shift_all_displacements) */
-#pragma omp parallel for schedule(static)
+     as-is (already containing the z_prev values after shift_all_displacements)
+
+     THREADS: this is the twin of shift_all_displacements() -- the same pass
+     over the rank's whole FFT slab, once per fragmentation segment, and it is
+     called from one place only, the segment loop in fragment.c.  The pragma
+     used to be bare, so it took its thread count from OMP_NUM_THREADS while
+     everything else on the fragmentation path takes it from NFragThreads.
+     That cost nothing in production, where OMP_NUM_THREADS = T anyway, but it
+     distorted the acceptance test, which pins OMP_NUM_THREADS=1 to isolate
+     FRAG_OMP: there this pass ran serial and inflated Fragmentation by 1.45 s
+     at (R=4,T=8) on gen10 -- the whole gap between the 1.09x measured at
+     OMP_NUM_THREADS=1 and the 1.03x measured at OMP_NUM_THREADS=8, same
+     binary.  The ternary keeps today's behaviour everywhere else: with
+     FRAG_OMP=NO, NFragThreads is 1 and the environment decides as before. */
+#pragma omp parallel for schedule(static) \
+    num_threads(NFragThreads > 1 ? NFragThreads : omp_get_max_threads())
   for (long long idx = 0; idx < MyGrids[0].total_local_size; ++idx)
   {
     products[idx].Vel[0] *= r1;

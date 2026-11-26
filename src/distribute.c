@@ -25,6 +25,10 @@
 */
 
 #include "pinocchio.h"
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #define BUFLEN 50000
 
@@ -46,7 +50,7 @@ static unsigned long long frag_offset;
 int intersection(int *, int *, int *);
 int send_data(int *, int);
 int recv_data(int *, int);
-int keep_data(int *, int *);
+int keep_data(int *, int *, double *);
 unsigned int fft_space_index(unsigned int, int *);
 unsigned int subbox_space_index(unsigned int, int *);
 int distribute_alltoall(void);
@@ -121,7 +125,7 @@ int distribute(void)
 #endif
 
   /* stores the data relative to the intersection of the fft box and subbox */
-  if (keep_data(my_fft_box, my_subbox))
+  if (keep_data(my_fft_box, my_subbox, NULL))
     return 1;
 
   comm_buffer = (product_data *)calloc(BUFLEN, sizeof(product_data));
@@ -246,12 +250,202 @@ static inline unsigned int dist_box_size(const int *box)
    the cached plan, bitmaps, and chunk buffers.  Called from both the
    default and staggered hypercube paths. */
 #ifndef CLASSIC_FRAGMENTATION
+/* ---- Where the hypercube's seconds go -----------------------------------
+   The phase report had one number for the whole exchange, 5.0-7.5 s on
+   gen10 at 320^3, i.e. 43-53% of Redistribution in every configuration, and
+   with a maximum at (R=8,T=4) that no model of volume plus log2(R) rounds
+   reproduces (it underestimates the middle by 1.5-2 s).  So the number is
+   split here: packing and unpacking are this rank's own work, MPI_Send and
+   MPI_Recv are blocking, so their time INCLUDES waiting for the peer -- which
+   is exactly the thing we cannot currently tell apart from arithmetic.
+
+   peer_exchange() is called only from distribute_alltoall(), which is
+   strictly serial on the thread that drives the sub-box loop, so file
+   statics are safe here and cost nothing.  distribute_alltoall() zeroes them
+   before the exchange and prints them with the other phases. */
+static double hc_pack, hc_send, hc_recv, hc_unpack;
+static unsigned long long hc_sent, hc_recvd, hc_sendcalls, hc_recvcalls;
+static int hc_peers;
+
+/* ---- Lo stesso totale tagliato per MACCHINA e per socket (D2, multi-nodo) -
+   L'ipercubo accoppia ogni rank con TUTTI gli altri, quindi QUANTI pari
+   stiano nello stesso socket lo decide solo quanti rank ci sono per socket:
+   7 di 31 a (32,1), 3 di 15 a (16,2), 1 di 7 a (8,4), 0 di 3 a (4,8).  Il
+   piazzamento non cambia quel CONTEGGIO -- ma cambia il VOLUME, e di molto,
+   perche' il traffico e' concentrato sui vicini in x e metterli o no nello
+   stesso socket sposta le particelle da un secchio all'altro.  Misurato su
+   Pleiadi a (8,4), a parita' di tutto il resto: same 4.8 M / cross 49.4 M col
+   giro (PIN_MODE=auto) contro same 48.2 M / cross 6.1 M a blocchi
+   (PIN_MODE=block).  Il commento che stava qui diceva che il piazzamento
+   cambia solo l'ORDINE: era sbagliato, e ci e' voluto l'esperimento per
+   vederlo.
+
+   TRE secchi, non due, perche' con piu' di una macchina il NUMERO del nodo
+   NUMA si ripete: il nodo 0 della macchina A e il nodo 0 della macchina B
+   sono due cose diverse, e a due secchi finivano insieme.  La classificazione
+   e' per la coppia (macchina, nodo NUMA):
+     0  same-sock    stesso socket della stessa macchina
+     1  cross-sock   stessa macchina, altro socket  (QPI/UPI)
+     2  off-node     un'altra macchina              (la rete)
+   e same+cross+off = pack+send+recv+unpack esattamente (vedi sotto perche'
+   non e' il tempo di parete della chiamata).
+
+   Da dove vengono i due identificatori:
+   * il nodo NUMA: pin.sh lo esporta in PIN_MY_NODE, che e' la via piu'
+     diretta e non aggiunge dipendenze.  Senza pin.sh si ripiega sulla
+     chiamata di sistema getcpu().  Se nemmeno quella risponde, il taglio
+     same-sock/cross-sock NON vale e il referto lo dichiara -- ma off-node
+     resta valido, perche' non dipende da getcpu.
+   * la macchina: MPI_Comm_split_type(MPI_COMM_TYPE_SHARED), e come nome si
+     prende il rank globale piu' basso del comunicatore a memoria condivisa.
+     E' lo stesso meccanismo che usa il ramo NODE_AWARE_DISTRIBUTE: non
+     aggiunge dipendenze e non si fida del nome di host. */
+enum { HC_SAME_SOCK = 0, HC_CROSS_SOCK = 1, HC_OFF_NODE = 2, HC_NCLASS = 3 };
+static double hc_t[HC_NCLASS];
+static unsigned long long hc_part[HC_NCLASS];
+static int hc_pk[HC_NCLASS];
+static int *hc_node = NULL;   /* nodo NUMA di ogni rank, una volta per run */
+static int *hc_host = NULL;   /* macchina di ogni rank, idem */
+static int hc_node_known = 0;
+
+static int hc_my_node(void)
+{
+  const char *e = getenv("PIN_MY_NODE");
+  if (e && *e)
+  {
+    char *end = NULL;
+    long v = strtol(e, &end, 10);
+    if (end != e && v >= 0)
+      return (int)v;
+  }
+#if defined(__linux__) && defined(SYS_getcpu)
+  {
+    unsigned int cpu = 0, node = 0;
+    if (syscall(SYS_getcpu, &cpu, &node, NULL) == 0)
+      return (int)node;
+  }
+#endif
+  return -1;
+}
+
+/* Il nome della macchina: il rank globale piu' basso fra quelli che
+   condividono la memoria.  Collettiva su MPI_COMM_WORLD, la chiamano tutti. */
+static int hc_host_id(void)
+{
+  MPI_Comm shm;
+  int leader = ThisTask;
+  if (MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, ThisTask,
+                          MPI_INFO_NULL, &shm) == MPI_SUCCESS)
+  {
+    /* chiave = ThisTask, quindi il rank 0 di shm e' il piu' basso del nodo */
+    MPI_Bcast(&leader, 1, MPI_INT, 0, shm);
+    MPI_Comm_free(&shm);
+  }
+  return leader;
+}
+
+/* Collettiva, una volta per run, dal thread che guida il ciclo dei sotto-box:
+   distribute_remote() e' seriale e in ordine globale di sotto-box, quindi
+   ogni rank ci arriva lo stesso numero di volte e nello stesso ordine. */
+static void hc_nodes_once(void)
+{
+  if (hc_node_known)
+    return;
+  hc_node_known = 1;
+
+  int mine[2];
+  mine[0] = hc_my_node();
+  mine[1] = hc_host_id();
+
+  hc_node = (int *)malloc((size_t)NTasks * sizeof(int));
+  hc_host = (int *)malloc((size_t)NTasks * sizeof(int));
+  int *buf = (int *)malloc((size_t)NTasks * 2 * sizeof(int));
+
+  /* Se la malloc fallisse su UN SOLO rank e quello tornasse subito, gli altri
+     resterebbero nell'Allgather per sempre.  Prima ci si mette d'accordo. */
+  int bad = (!hc_node || !hc_host || !buf), anybad = 0;
+  MPI_Allreduce(&bad, &anybad, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  if (anybad)
+  {
+    free(hc_node);
+    free(hc_host);
+    free(buf);
+    hc_node = hc_host = NULL;
+    if (!ThisTask)
+      printf("  hc nodes:      memoria insufficiente per il taglio per"
+             " socket: i tre secchi restano a zero\n");
+    return;
+  }
+
+  MPI_Allgather(mine, 2, MPI_INT, buf, 2, MPI_INT, MPI_COMM_WORLD);
+  for (int r = 0; r < NTasks; r++)
+  {
+    hc_node[r] = buf[2 * r];
+    hc_host[r] = buf[2 * r + 1];
+  }
+  free(buf);
+
+  if (!ThisTask)
+  {
+    int unknown = 0, nhost = 0;
+    for (int r = 0; r < NTasks; r++)
+    {
+      if (hc_node[r] < 0)
+        unknown++;
+      if (hc_host[r] == r)   /* r e' il capo della propria macchina */
+        nhost++;
+    }
+    printf("  hc hosts:     ");
+    for (int r = 0; r < NTasks; r++)
+      printf(" %d", hc_host[r]);
+    printf("   (%d macchina/e; il nome e' il rank piu' basso di ognuna)\n",
+           nhost);
+    if (unknown)
+      printf("  hc nodes:      %d rank su %d non sanno il proprio nodo NUMA:"
+             " il taglio same-sock/cross-sock non vale (off-node si')\n",
+             unknown, NTasks);
+    else
+    {
+      printf("  hc nodes:     ");
+      for (int r = 0; r < NTasks; r++)
+        printf(" %d", hc_node[r]);
+      printf("   (nodo NUMA di ogni rank)\n");
+    }
+    fflush(stdout);
+  }
+}
+
 static void peer_exchange(int partner, int send_first,
                           dist_peer_plan *plan,
                           unsigned int *bm_recvbuf, int *bm_rdispls,
                           dist_data *send_chunk, dist_data *recv_chunk,
                           MPI_Datatype dist_data_type)
 {
+  int hc_busy = (plan[partner].sendcount || plan[partner].recvcount);
+  if (hc_busy)
+    hc_peers++;
+
+  /* same-sock / cross-sock / off-node: il taglio dello stesso totale.
+     Senza hc_host (malloc fallita) non si classifica niente, invece di
+     mettere tutto in un secchio sbagliato. */
+  int hc_cls = HC_OFF_NODE;
+  if (hc_host && hc_host[partner] == hc_host[ThisTask])
+    hc_cls = (hc_node && hc_node[ThisTask] >= 0 &&
+              hc_node[partner] == hc_node[ThisTask]) ? HC_SAME_SOCK
+                                                     : HC_CROSS_SOCK;
+
+  /* I tre secchi dividono ESATTAMENTE i quattro cronometri, non il tempo di
+     parete della chiamata: si prende la somma dei quattro all'ingresso e la
+     si ritoglie all'uscita.  Prima si usava il tempo di parete, e quella era
+     una quantita' leggermente DIVERSA -- dentro c'era anche il lavoro che i
+     quattro cronometri non coprono (il `continue` quando non c'e' niente da
+     spedire, il giro sui box).  A 320^3 i due conti danno 8.32 contro 8.31 s,
+     cioe' lo 0.1%: invisibile.  A 128^3 in un container, dove uno scambio
+     dura un millisecondo, era il 50%, e un referto che non torna non si usa.
+     Cosi' invece same+cross+off = pack+send+recv+unpack per costruzione, e
+     chi legge puo' controllarlo con la somma. */
+  double hc_s0 = hc_pack + hc_send + hc_recv + hc_unpack;
+
   for (int phase = 0; phase < 2; phase++)
   {
     int do_send = (phase == 0) ? send_first : !send_first;
@@ -264,6 +458,7 @@ static void peer_exchange(int partner, int send_first,
 
       unsigned int *bm_ptr = bm_recvbuf + bm_rdispls[partner];
       int bufcount = 0;
+      double t_p = MPI_Wtime();
 
       for (int box = 0; box < plan[partner].nsend_int; box++)
       {
@@ -292,7 +487,13 @@ static void peer_exchange(int partner, int send_first,
 
           if (bufcount == BUFLEN)
           {
+            double t_s = MPI_Wtime();
+            hc_pack += t_s - t_p;
             MPI_Send(send_chunk, bufcount, dist_data_type, partner, 0, MPI_COMM_WORLD);
+            t_p = MPI_Wtime();
+            hc_send += t_p - t_s;
+            hc_sent += (unsigned long long)bufcount;
+            hc_sendcalls++;
             bufcount = 0;
           }
         }
@@ -300,7 +501,16 @@ static void peer_exchange(int partner, int send_first,
       }
 
       if (bufcount > 0)
+      {
+        double t_s = MPI_Wtime();
+        hc_pack += t_s - t_p;
         MPI_Send(send_chunk, bufcount, dist_data_type, partner, 0, MPI_COMM_WORLD);
+        hc_send += MPI_Wtime() - t_s;
+        hc_sent += (unsigned long long)bufcount;
+        hc_sendcalls++;
+      }
+      else
+        hc_pack += MPI_Wtime() - t_p;
     }
     else
     {
@@ -314,8 +524,13 @@ static void peer_exchange(int partner, int send_first,
         if (chunk > BUFLEN)
           chunk = BUFLEN;
 
+        double t_r = MPI_Wtime();
         MPI_Recv(recv_chunk, chunk, dist_data_type, partner, 0,
                  MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        double t_u = MPI_Wtime();
+        hc_recv += t_u - t_r;
+        hc_recvd += (unsigned long long)chunk;
+        hc_recvcalls++;
 
         for (int ri = 0; ri < chunk; ri++)
         {
@@ -330,8 +545,22 @@ static void peer_exchange(int partner, int send_first,
           unsigned int spos = COORD_TO_INDEX(l[_x_], l[_y_], l[_z_], subbox.Lgwbl);
           dist_append_frag(spos, &recv_chunk[ri].prod);
         }
+        hc_unpack += MPI_Wtime() - t_u;
         received += chunk;
       }
+    }
+  }
+
+  if (hc_host)
+  {
+    /* il TEMPO si somma sempre, cosi' la somma dei secchi torna; il CONTO
+       dei pari solo per i pari che hanno davvero scambiato qualcosa */
+    hc_t[hc_cls] += (hc_pack + hc_send + hc_recv + hc_unpack) - hc_s0;
+    if (hc_busy)
+    {
+      hc_part[hc_cls] += (unsigned long long)plan[partner].sendcount +
+                         (unsigned long long)plan[partner].recvcount;
+      hc_pk[hc_cls]++;
     }
   }
 }
@@ -366,7 +595,8 @@ int distribute_local(dist_carry *c)
      and under MPI_THREAD_FUNNELED only the thread that initialised MPI may
      call into MPI -- MPI_Wtime() included, harmless as it is in practice. */
   t0 = omp_get_wtime();
-  if (keep_data(my_fft_box, c->my_subbox))
+  c->t_keep3[0] = c->t_keep3[1] = c->t_keep3[2] = 0.0;
+  if (keep_data(my_fft_box, c->my_subbox, c->t_keep3))
     return 1;
   c->t_keep = omp_get_wtime() - t0;
   c->offset = frag_offset;
@@ -712,6 +942,19 @@ int distribute_remote(dist_carry *c)
   }
 #endif /* NODE_AWARE_DISTRIBUTE */
 
+  /* Zeroed here and not inside the branch below, because the
+     MULTILAYER_DISTRIBUTE path calls peer_exchange() too. */
+  hc_nodes_once();
+  hc_pack = hc_send = hc_recv = hc_unpack = 0.0;
+  hc_sent = hc_recvd = hc_sendcalls = hc_recvcalls = 0;
+  hc_peers = 0;
+  for (int c = 0; c < HC_NCLASS; c++)
+  {
+    hc_t[c] = 0.0;
+    hc_part[c] = 0;
+    hc_pk[c] = 0;
+  }
+
 #ifndef MULTILAYER_DISTRIBUTE
   /* ---- Allocate chunk buffers ---- */
   send_chunk = (dist_data *)malloc(BUFLEN * sizeof(dist_data));
@@ -942,6 +1185,34 @@ int distribute_remote(dist_carry *c)
            "    alltoall cnt:  %10.3f s\n"
            "    hypercube:     %10.3f s\n",
            t_keep, t_plan, t_bm_build, t_bm_xchg, t_filter, t_alltoall, t_hypercube);
+
+  /* The hypercube, split.  "hc send" and "hc recv" are blocking calls, so
+     they include the wait for the peer; "hc pack" and "hc unpack" are this
+     rank's own arithmetic and memory.  accept/sumphases.awk sums only the
+     lines whose label is letters and spaces and whose value ends in " s", so
+     it takes these four and leaves the volume line and the three buckets
+     (hyphen in the label) alone -- which is what we want, because the three
+     buckets are the SAME seconds split another way, not extra ones.
+     "chunk" is the size in bytes of one MPI_Send of the hypercube: it is the
+     message size to use when measuring the fabric with accept/run_sonda.sh,
+     instead of guessing it. */
+  if (!ThisTask)
+    printf("    hc pack:       %10.3f s\n"
+           "    hc send:       %10.3f s\n"
+           "    hc recv:       %10.3f s\n"
+           "    hc unpack:     %10.3f s\n"
+           "    hc volume:     %llu sent  %llu recv  %d peer(s)  %llu send call(s)  %llu recv call(s)  chunk %zu B\n"
+           "    hc same-sock:  %10.3f s\n"
+           "    hc cross-sock: %10.3f s\n"
+           "    hc off-node:   %10.3f s\n"
+           "    hc sockvol:    %llu same-sock  %llu cross-sock  %llu off-node  (particelle)\n"
+           "    hc sockpeers:  %d same-sock  %d cross-sock  %d off-node\n",
+           hc_pack, hc_send, hc_recv, hc_unpack,
+           hc_sent, hc_recvd, hc_peers, hc_sendcalls, hc_recvcalls,
+           (size_t)BUFLEN * sizeof(dist_data),
+           hc_t[HC_SAME_SOCK], hc_t[HC_CROSS_SOCK], hc_t[HC_OFF_NODE],
+           hc_part[HC_SAME_SOCK], hc_part[HC_CROSS_SOCK], hc_part[HC_OFF_NODE],
+           hc_pk[HC_SAME_SOCK], hc_pk[HC_CROSS_SOCK], hc_pk[HC_OFF_NODE]);
 
   /* Report min/max across tasks for each phase to detect outliers */
   {
@@ -1415,9 +1686,18 @@ int recv_data(int *mybox, int sender)
   return 0;
 }
 
-int keep_data(int *fft_box, int *sub_box)
+int keep_data(int *fft_box, int *sub_box, double *t3)
 {
-  /* this routine transfers products from the fft space to the subbox space */
+  /* this routine transfers products from the fft space to the subbox space.
+
+     t3, when not NULL, collects the time of the THREE passes this function
+     makes over the cells of each intersection box: build_distmap(),
+     update_distmap() and the copy loop.  It exists because the split between
+     them could until now only be DEDUCED from the remote half's timers
+     (t_bm_build, t_filter), which measure the same two routines on different
+     volumes; and twice in this project a deduction of that kind turned out
+     wrong by a factor of several.  omp_get_wtime(), not MPI_Wtime(), for the
+     reason given in distribute_local(): worker threads do not call MPI. */
 
 #ifndef CLASSIC_FRAGMENTATION
   unsigned int *map, mapl;
@@ -1446,8 +1726,23 @@ int keep_data(int *fft_box, int *sub_box)
     /* map of needed particles */
     mapl = distmap_length(size);
     map = (unsigned int *)calloc(mapl, sizeof(unsigned int));
+
+    double tp = (t3 ? omp_get_wtime() : 0.0);
     build_distmap(map, interbox + off);
+    if (t3)
+    {
+      double now = omp_get_wtime();
+      t3[0] += now - tp;
+      tp = now;
+    }
+
     update_distmap(map, interbox + off);
+    if (t3)
+    {
+      double now = omp_get_wtime();
+      t3[1] += now - tp;
+      tp = now;
+    }
 
     /* copy data */
     for (i = 0; i < size; i++)
@@ -1463,6 +1758,8 @@ int keep_data(int *fft_box, int *sub_box)
         ++frag_offset;
       }
     }
+    if (t3)
+      t3[2] += omp_get_wtime() - tp;
     free(map);
 #endif
   }
