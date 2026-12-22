@@ -738,17 +738,29 @@ int fragment()
     if (!turn)
     {
 
-      /* it creates the map by setting to 1 the well-resolved region */
       if (!ThisTask)
         printf("[%s] Creating map of needed particles\n", fdate());
 
+      /* it creates the map by setting to 1 the well-resolved region.
+         One thread per sub-box: create_map() touches only frag_map_update and
+         subbox, both per-arena, so the sub-boxes are independent and the order
+         cannot matter.  A return from inside a parallel region is not allowed,
+         so the error leaves the loop in a reduction, as it already does for
+         distribute_local(). */
+      int map_err = 0;
+#ifdef FRAG_OMP
+#pragma omp parallel for num_threads(NFragThreads) schedule(static, 1) \
+    reduction(+ : map_err) if (NFragThreads > 1)
+#endif
       for (int isub = 0; isub < FRAG_NSUB; isub++)
       {
         FRAG_BIND(isub);
-        if (create_map())
-          return 1;
+        map_err += (create_map() != 0);
         FRAG_SAVE(isub);
       }
+
+      if (map_err)
+        return 1;
 
       /* the rest of the first turn is skipped if there are PBCs in all directions */
       if (all_pbc)
@@ -762,17 +774,28 @@ int fragment()
         printf("[%s] Updating map of needed particles\n", fdate());
 
       /* update_map() zeroes its own output, so the per-sub-box counts have to
-         be accumulated here to give the rank total that gets reduced below */
-      nadd[0] = nadd[1] = 0;
+         be accumulated here to give the rank total that gets reduced below.
+         One thread per sub-box, as for create_map() above.  The counters are
+         scalars and not nadd[0]/nadd[1] because an array-element reduction
+         needs OpenMP 4.5; the cast back to unsigned int reproduces the old
+         arithmetic bit for bit. */
+      unsigned long long add_needed = 0, add_beyond = 0;
+#ifdef FRAG_OMP
+#pragma omp parallel for num_threads(NFragThreads) schedule(static, 1) \
+    reduction(+ : add_needed, add_beyond) if (NFragThreads > 1)
+#endif
       for (int isub = 0; isub < FRAG_NSUB; isub++)
       {
         unsigned int nadd_sub[2];
         FRAG_BIND(isub);
         update_map(nadd_sub);
-        nadd[0] += nadd_sub[0];
-        nadd[1] += nadd_sub[1];
+        add_needed += nadd_sub[0];
+        add_beyond += nadd_sub[1];
         FRAG_SAVE(isub);
       }
+
+      nadd[0] = (unsigned int)add_needed;
+      nadd[1] = (unsigned int)add_beyond;
 
       mynadd[0] = nadd[0];
       mynadd[1] = nadd[1];
